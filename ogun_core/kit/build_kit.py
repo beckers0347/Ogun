@@ -285,6 +285,13 @@ def plugin_prompt(app: str, base_import: str) -> str:
     """The plugin-builder system prompt. Reply = exactly two fenced python blocks, nothing else."""
     return f"""Write a plugin tool for {app} (local assistant, Windows, Python 3.12). Reply with EXACTLY two fenced ```python blocks - the tool, then its test - and no other text.
 
+AST RULES (a draft that breaks one is rejected before its test runs):
+- NEVER use `except Exception`. You MUST catch specific exceptions like `ValueError` or `requests.exceptions.RequestException`. No bare `except:` either.
+- The class and `execute()` each have a docstring; `execute` is annotated `-> ToolResult`; every parameters_schema property has "type" and "description".
+- torch, tensorflow, jax, diffusers or transformers only with `requires_gpu = True` on the class.
+- No faked results: no simulated responses, example.com URLs or hard-coded outputs.
+- The test includes a missing required parameter (`{{}}`) and a `None` case, both expecting "error".
+
 TOOL (plugins/custom_tools/<name>.py)
 - `{base_import}`; one class inheriting BaseTool, with a class docstring saying what it does.
 - Class attributes: `name` (snake_case str), `version = "1.0.0"`, `description` (one precise sentence: what it returns), `parameters_schema` (JSON Schema dict; every property has "type" and "description"; list "required").

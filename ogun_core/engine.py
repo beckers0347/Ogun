@@ -743,9 +743,9 @@ class CoreEngine:
             self._plugin_build_active = True
             saved_messages = list(self.messages)
             try:
-                from ogun_core.config import BUILD_MAX_ATTEMPTS
+                from ogun_core.config import PLUGIN_MAX_ATTEMPTS
                 ok, final_msg, _ = build_plugin_staged(self, self.plugin_manager, update_request, force_name=_pname,
-                                                       max_attempts=BUILD_MAX_ATTEMPTS)
+                                                       max_attempts=PLUGIN_MAX_ATTEMPTS)
             except TimeoutError:
                 ok, final_msg = False, f"Model request timed out while updating the '{_pname}' plugin; it was not changed."
             finally:
@@ -764,9 +764,9 @@ class CoreEngine:
             self._plugin_build_active = True
             saved_messages = list(self.messages)
             try:
-                from ogun_core.config import BUILD_MAX_ATTEMPTS
+                from ogun_core.config import PLUGIN_MAX_ATTEMPTS
                 ok, final_msg, _ = build_plugin_staged(self, self.plugin_manager, effective_user_text,
-                                                       max_attempts=BUILD_MAX_ATTEMPTS)
+                                                       max_attempts=PLUGIN_MAX_ATTEMPTS)
             except TimeoutError:
                 ok, final_msg = False, "Model request timed out while building the plugin; nothing was added."
             finally:

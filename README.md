@@ -237,14 +237,15 @@ All optional. Set them as environment variables before running `run_ogun.bat`.
 | `OGUN_NUM_GPU` | - | custom layer count (`12`), or `auto` to let Ollama decide; overrides the profile |
 | `OGUN_KEEP_ALIVE` | `2m` | how long an idle model stays loaded |
 | `OGUN_UNLOAD_ON_EXIT` | `1` | set `0` to keep the model loaded after Ogun exits |
-| `OGUN_BUILD_MAX_ATTEMPTS` | `0` | `0` = plugin and tool builds retry until they pass; a number (e.g. `5`) caps them |
+| `OGUN_BUILD_MAX_ATTEMPTS` | `0` | `0` = command-line tool builds retry until they pass; a number (e.g. `5`) caps them |
+| `KIT_PLUGIN_MAX_ATTEMPTS` | `3` | plugin builds research the library first, write a short plan, then code; after this many attempts they stop and ask you to clarify (`0` = no limit) |
 | `OGUN_BUILD_RESEARCH` | `1` | plugin and tool builds search the web (DuckDuckGo) for how to use a library and for errors that keep coming back; `0` turns it off (the older name `OGUN_WEB_RESEARCH=0` works too); see [Safety model](#safety-model) |
 | `KIT_PIP_INSTALL` | `1` | plugin builds pip-install the packages a draft imports into Ogun's `.venv`; `0` turns it off |
 | `KIT_HEAVY_PLUGIN_TIMEOUT` | `1800` | seconds a plugin on torch/diffusers/transformers (large models) may take for its test and each run; other plugins get 30 |
 | `OGUN_CHAT_WEB` | `1` | answers may call the `web_search` tool for current information; `0` keeps chat offline |
 | `OGUN_BRAVE_API_KEY` | - | a [Brave Search API](https://brave.com/search/api/) key: full, current web results for `web_search` (without one: DuckDuckGo Instant Answers + Wikipedia) |
 | `OGUN_SEARXNG_URL` | - | your own SearXNG instance (e.g. `http://127.0.0.1:8888`) as a `web_search` backend |
-| `KIT_HYBRID_CHAT` | `1` | answers run on a smaller CPU model while the GPU is busy (another app's job, a plugin build, or not enough free VRAM); `0` = always the main model |
+| `KIT_HYBRID_CHAT` | `1` | answers run on a smaller CPU model while the GPU is busy (another app's job, a plugin build, or not enough free VRAM); `always` = every answer on the CPU (`num_gpu: 0`, much slower); `0` = always the main model |
 | `KIT_CPU_CHAT_MODEL` | auto | the CPU model for those answers (default: the largest installed model of the same family that is smaller than the main one, e.g. `qwen2.5-coder:7b`) |
 | `KIT_MAX_THREADS` | `16` | upper limit for `num_thread`, which is the number of physical **performance** cores (E-cores and SMT threads are left out) |
 
@@ -378,7 +379,7 @@ Every path Ogun uses is resolved relative to its own folder, so you can clone or
 | The GPU runs out of memory | `/vram shared` or `/vram free`; close other GPU programs |
 | `py` is not recognised | install Python 3.12 from python.org with the "py launcher" option |
 | The launcher won't start in a folder with spaces | it quotes paths and works in folders like `C:\Users\Jane Doe\Ogun`; if it fails, re-download and check antivirus quarantine |
-| A build keeps going without passing | press `Ctrl+C`, reword the request more simply, or write the plugin yourself using the contract above. `OGUN_BUILD_MAX_ATTEMPTS=5` makes builds give up on their own |
+| A build keeps going without passing | plugin builds stop after 3 attempts and say what they need (a library or API, an example input and output); for tool builds press `Ctrl+C`, reword the request more simply, or set `OGUN_BUILD_MAX_ATTEMPTS=5` |
 
 ## Known limitations
 

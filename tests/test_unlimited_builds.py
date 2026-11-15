@@ -545,12 +545,13 @@ def test_build_research_is_on_by_default_and_can_be_turned_off(monkeypatch):
     assert research.web_research_enabled() is False
 
 
-def test_command_line_plugin_build_uses_no_limit_setting():
-    """--build-plugin called build_plugin_staged without max_attempts, so it still stopped after 3 attempts."""
+def test_command_line_plugin_build_uses_the_plugin_cap():
+    """--build-plugin once called build_plugin_staged without max_attempts. Since 2026-11-14 plugin builds use the
+    shared cap (kit/plugin_pipeline.PLUGIN_MAX_ATTEMPTS: 3, then ask the user to clarify)."""
     src = (Path(__file__).resolve().parents[1] / "main.py").read_text(encoding="utf-8")
     call = src[src.index("build_plugin_staged(\n"):]
     call = call[:call.index(")")]
-    assert "max_attempts=BUILD_MAX_ATTEMPTS" in call, call
+    assert "max_attempts=PLUGIN_MAX_ATTEMPTS" in call, call
 
 
 ROMAN_TEST = """import sys

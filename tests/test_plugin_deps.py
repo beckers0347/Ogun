@@ -152,7 +152,7 @@ def test_cannot_build_installs_what_it_names_and_redrafts(installer):
 def test_fakes_are_always_rejected_but_never_end_the_build():
     eng, pm = _Engine([f"```python\n{FAKE_TOOL}\n```\n```python\n{TEST}\n```"]), _PM(ok_on=1)
     ok, msg, _ = plb.build_plugin_staged(eng, pm, "Build me a plugin that generates images from text", max_attempts=5)
-    assert not ok and "failed after 5 attempts" in msg, msg          # ran to the limit, never a refusal
+    assert not ok and "couldn't build this plugin in 5 attempts" in msg, msg   # ran to the cap, asks to clarify
     assert pm.calls == 0, "a fake must never reach install"
     assert "FAKE RESULT" in eng.prompts[1] and "installed automatically" in eng.prompts[1]
 

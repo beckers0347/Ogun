@@ -16,6 +16,8 @@ The CPU model needs Ollama to keep two models loaded (OLLAMA_MAX_LOADED_MODELS=2
 loading it would push the GPU model out of memory in the middle of the GPU job.
 
   choose_chat(main_model, need_gb, host) -> Route(model, options, on_cpu, reason)
+
+KIT_HYBRID_CHAT: 1 (default) = CPU only while the GPU is busy; always = every answer on the CPU; 0 = never.
 """
 from __future__ import annotations
 
@@ -116,8 +118,15 @@ def cpu_chat_model(main_model: str, host: str) -> Optional[str]:
 
 def choose_chat(main_model: str, need_gb: float, host: str = "http://127.0.0.1:11434") -> Route:
     """Where a chat/research answer should run right now (see the module docstring)."""
-    if os.environ.get("KIT_HYBRID_CHAT", "1").strip().lower() in ("0", "false", "no", "off"):
+    mode = os.environ.get("KIT_HYBRID_CHAT", "1").strip().lower()
+    if mode in ("0", "false", "no", "off"):
         return Route(main_model, reason="hybrid routing off (KIT_HYBRID_CHAT=0)")
+    if mode == "always":
+        # The original spec: every chat/research answer on the CPU (num_gpu 0), coding stays on the GPU. Measured
+        # 15x slower than the GPU for the same model, so it is opt-in.
+        cpu_model = cpu_chat_model(main_model, host) or main_model
+        return Route(cpu_model, {"num_gpu": 0, "num_thread": default_threads()}, on_cpu=True,
+                     reason=f"chat always on the CPU (KIT_HYBRID_CHAT=always): {cpu_model}")
     holders = gpu_job_holders()
     why = ""
     if holders:

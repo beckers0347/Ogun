@@ -383,7 +383,7 @@ def test_f5_self_correction_exhausted_reports_failure() -> None:
 
         assert success is False
         assert "[FAIL]" in msg
-        assert "after 2 attempts" in msg
+        assert "in 2 attempts" in msg and "tell me" in msg      # the cap asks the user to clarify
 
 
 # -----------------------------------------------------------------------------

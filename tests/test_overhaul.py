@@ -110,7 +110,9 @@ def test_prompt_is_code_only_with_the_template_rules():
     for part in ("EXACTLY two fenced", "no other text", "requires_gpu = True", "-> ToolResult", "PEP 484",
                  "never a bare `except:` or `except Exception`", "malformed JSON", "missing required parameter"):
         assert part in p, part
-    assert len(p) < 3200
+    assert "NEVER use `except Exception`. You MUST catch specific exceptions like `ValueError` or " \
+           "`requests.exceptions.RequestException`." in p
+    assert len(p) < 4000
 
 
 def test_quality_rules_for_generated_plugins():
@@ -274,3 +276,66 @@ def test_a_quoted_path_with_spaces_from_json_output(tmp_path):
     (folder / "a cat.png").write_bytes(PNG)
     result = json.dumps({"status": "success", "output": {"path": str(folder / "a cat.png")}})
     assert len(images.find_images(result, tmp_path)) == 1
+
+
+# ------------------------------------------------------------------------- Research -> Plan -> Execute, cap, reflection
+def test_research_then_plan_feeds_the_draft():
+    from ogun_core.kit import plugin_pipeline as pp
+    asked, searched = [], []
+
+    def chat(prompt, n):
+        asked.append(prompt)
+        if "search queries" in prompt:
+            return "1. pillow ImageDraw text example\n2) python Pillow ImageFont truetype docs\n```bad```"
+        return "Use Pillow: Image.new, ImageDraw.text. Catch OSError, ValueError. Reject None text."
+
+    notes = pp.research_and_plan(chat, lambda q: searched.append(q) or f"- {q} (https://pillow.readthedocs.io)", "x",
+                                 log=lambda m: None)
+    assert searched == ["pillow ImageDraw text example", "python Pillow ImageFont truetype docs"]
+    assert "=== RESEARCH (web) ===" in notes and "=== PLAN (follow it) ===" in notes and "Catch OSError" in notes
+    assert "pillow.readthedocs.io" in asked[-1], "the plan is written from the research"
+    assert pp.research_and_plan(lambda p, n: "", None, "x", log=lambda m: None) == ""
+
+
+def test_reflection_and_clarification():
+    from ogun_core.kit import plugin_pipeline as pp
+    assert pp.reflection("**REFLECTION:** line 12 used except Exception -> catch ValueError\n```python\n```") == \
+        "line 12 used except Exception -> catch ValueError"
+    msg = pp.clarification_message(3, "AssertionError: 1 != 2", "catch ValueError")
+    assert "in 3 attempts" in msg and "AssertionError: 1 != 2" in msg and "catch ValueError" in msg
+    assert "library or web API" in msg and "Nothing was registered" in msg
+    assert pp.PLUGIN_MAX_ATTEMPTS == 3
+
+
+def test_every_fix_prompt_asks_for_a_reflection_first():
+    from ogun_core import plugin_builder as plb
+    from ogun_core.kit.plugin_pipeline import REFLECTION_RULE
+
+    class Eng:
+        def __init__(self):
+            self.prompts = []
+            self.client = SimpleNamespace(call_history=[], chat=lambda *a, **k: {"content": ""})
+
+        def run_turn(self, p):
+            self.prompts.append(p)
+            return "REFLECTION: test failed -> fix\n```python\nclass T:\n    name: str = 'adder'\n```\n```python\nassert True\n```"
+
+    class PM:
+        def create_or_update_plugin(self, *a):
+            return SimpleNamespace(status="error", error_trace="AssertionError: 2 != 3")
+
+    eng = Eng()
+    ok, msg, _ = plb.build_plugin_staged(eng, PM(), "Build adder plugin", max_attempts=3)
+    assert not ok and "couldn't build this plugin in 3 attempts" in msg and "tell me" in msg
+    fixes = [p for p in eng.prompts if "FAILED verification" in p]
+    assert fixes and all(REFLECTION_RULE in p for p in fixes)
+    assert "Reflection" not in eng.prompts[0]
+
+
+def test_chat_can_be_sent_to_the_cpu_always(route, monkeypatch):
+    monkeypatch.setenv("KIT_HYBRID_CHAT", "always")
+    r = gpu_route.choose_chat("qwen2.5-coder:14b", 9.6)
+    assert r.on_cpu and r.model == "qwen2.5-coder:7b" and r.options["num_gpu"] == 0
+    route.cpu = None
+    r = gpu_route.choose_chat("qwen2.5-coder:14b", 9.6)
+    assert r.on_cpu and r.model == "qwen2.5-coder:14b" and r.options["num_gpu"] == 0

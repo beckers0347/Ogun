@@ -9,7 +9,7 @@ import sys
 from typing import Callable, Optional, Tuple
 
 from ogun_core import autotune
-from ogun_core.config import BUILD_MAX_ATTEMPTS, MODEL_NAME, OLLAMA_HOST, PLUGIN_BUILDER_PROMPT
+from ogun_core.config import BUILD_MAX_ATTEMPTS, MODEL_NAME, OLLAMA_HOST, PLUGIN_BUILDER_PROMPT, PLUGIN_MAX_ATTEMPTS
 from ogun_core.config import set_vram_profile
 from ogun_core.engine import CoreEngine, OllamaClient, handle_vram_command, unload_model
 from ogun_core.paths import init_user_workspace
@@ -117,7 +117,7 @@ def build_plugin(engine: CoreEngine, plugin_manager: PluginManager, request_text
         engine=engine,
         plugin_manager=plugin_manager,
         request_text=request_text,
-        max_attempts=BUILD_MAX_ATTEMPTS,
+        max_attempts=PLUGIN_MAX_ATTEMPTS,
     )
     return success, msg
 

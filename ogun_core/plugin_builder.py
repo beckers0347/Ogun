@@ -17,6 +17,8 @@ from ogun_core.kit.deps import (AUTO_INSTALL_NOTE, DependencyGuard, cannot_build
                                 missing_modules, packages_from_text)
 from ogun_core.kit.build_kit import edge_case_problems, plugin_prompt, plugin_quality_problems
 from ogun_core.kit.plugin_runner import gpu_import_problems
+from ogun_core.kit.plugin_pipeline import (REFLECTION_RULE, clarification_message, reflection,
+                                          research_and_plan)
 from ogun_core.kit.build_kit import (  # noqa: F401 - shared helpers, re-exported
     BASE_TEMPERATURE,
     MAX_FIXES_PER_DRAFT,
@@ -272,6 +274,17 @@ def _build_plugin_staged(
     # packages that can't be installed at all end the build after a few tries (see kit/deps.py).
     deps = DependencyGuard(local=("ogun_core", "plugins"))
     pkg_note = AUTO_INSTALL_NOTE
+    # Steps 1-2 of Research -> Plan -> Execute (kit/plugin_pipeline.py): web docs for the library/API, then a short
+    # plan; every draft and fix prompt carries them. Test doubles (no real engine) skip both.
+    plan_notes = ""
+    last_reflection = ""
+    from ogun_core.engine import OllamaClient
+    if isinstance(engine, CoreEngine) and isinstance(getattr(engine, "client", None), OllamaClient):
+        from ogun_core.research import search_web, web_research_enabled
+        plan_notes = research_and_plan(
+            lambda p, n: generate(engine, p, 0.2, num_predict=n),
+            (lambda q: search_web(q, 3)) if web_research_enabled() else None, request_text,
+            log=lambda m: print(m.replace("[Plugin Builder]", "[Ogun Plugin Builder]"), flush=True))
 
     if unbounded:
         print("[Ogun Plugin Builder] No attempt limit: fixing until the plugin passes its test. Ctrl+C stops it.",
@@ -332,6 +345,8 @@ def _build_plugin_staged(
                     )
                     if pkg_note:
                         stage1_prompt += f"\n\n{pkg_note}"
+                    if plan_notes:
+                        stage1_prompt += f"\n\n{plan_notes}"
                     if research_notes:
                         stage1_prompt += f"\n\n{research_notes}"
                     _fresh_history()
@@ -415,6 +430,8 @@ def _build_plugin_staged(
                                                             else (f"{STUCK_NOTE}\n" if streak >= 2 else "")))
                         + (f"{fit_feedback(research_notes, 1500)}\n" if research_notes else "")
                         + (f"{pkg_note}\n" if pkg_note else "")
+                        + (f"{fit_feedback(plan_notes, 1800)}\n" if plan_notes else "")
+                        + f"=== REFLECT FIRST ===\n{REFLECTION_RULE}\n"
                         + "=== HOW TO FIX ===\n"
                         "Find the failing check above and the input it uses. If that check matches the plugin "
                         "request, the TOOL is wrong: change the tool so it handles that input. Only change the test "
@@ -425,6 +442,10 @@ def _build_plugin_staged(
                     )
                     _fresh_history()
                     fix_reply = generate(engine, correction_prompt, temperature)
+                    _refl = reflection(fix_reply)
+                    if _refl:
+                        last_reflection = _refl
+                        print(f"[Ogun Plugin Builder] Reflection: {_refl}", flush=True)
                     if cannot_build(fix_reply):
                         # Not a reason to stop: install what the model says it needs, look up how to use it, redraft.
                         _reason = cannot_build(fix_reply)
@@ -592,9 +613,10 @@ def _build_plugin_staged(
             plugin_name,
         )
 
+    # The cap (kit/plugin_pipeline.PLUGIN_MAX_ATTEMPTS): stop and ask the user to clarify instead of guessing on.
     return (
         False,
-        f"[FAIL] Plugin creation failed after {max_attempts} attempts. Last error: {last_error}",
+        f"[FAIL] {clarification_message(max_attempts, last_error, last_reflection)}",
         plugin_name,
     )
 

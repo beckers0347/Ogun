@@ -1,14 +1,15 @@
 {
   "version": "1.0.0",
   "files": {
-    "__init__.py": "b9b3ea9fb0f02391aca6badf997f6bdb167aff11da6404f5e42662f34cf4acf3",
-    "build_kit.py": "7c2c68489ea483e55d1fd20b6095499d8a8091d429a2e0cb1212eef797c755ad",
+    "__init__.py": "28c2d1b8c548aa6eaa4cb674f0c05abec8579dd46fcefd93c8e4f663329cd665",
+    "build_kit.py": "1c0b4b3f1a937983cea0aa1d02523baa6edd27299d53a876d1e85ab9ebf28315",
     "context_ledger.py": "4db15f60407e7f7d040d0f6d0c3e71f3a2296ca4365c6332aefed1c439494c39",
     "cpu_topology.py": "af0fe64ac5cd9005f38cd3ee5a3f91c6966273b0ea3a4d31942aa9c7a82e1636",
     "deps.py": "4a090e929134c11b13f78b7c59dd1aad2b91b3b190a86ef0e1098eb38b496929",
     "gpu_lease.py": "968d34fd58cb45fc1abb93d9f986a3ecc3c02cf59935c48bc41d11245e9b769b",
-    "gpu_route.py": "d809bb45b6d3f53f3cc3d64a6edd9d20b1fd9256622d271512635e8133080955",
+    "gpu_route.py": "b0d1aeff97a9c388f9a569c28bd137181338c1dea70711f7eac644d0621ceb77",
     "plugin_intent.py": "959a21cdcf1580aab6cec055e848b29ab36a809d91aa486799dd97fc490645ba",
+    "plugin_pipeline.py": "3cdcbb9a306866fced538eb89ff4cb74567f169c3a4a1dbdd6ff70acc56d3041",
     "plugin_runner.py": "5038bead3dc30fc8321e6a7ed1cd24f5497890ec9dc9601d52767fc88d784acf",
     "run_journal.py": "3c4e4e7b2e0d1a10db2862c5b98f8834196fc27b716e22594a3c7d2b493c4657",
     "sampling.py": "89d5228926dc0d6f82942809d86aac35a049c0a3cb10fb4dbbc11e0eff5c90ad",

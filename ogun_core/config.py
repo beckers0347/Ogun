@@ -264,6 +264,9 @@ REQUEST_TIMEOUT = 300.0
 # Tool builds (workspace tools and plugin updates): 0 = no attempt limit. They research and retry until they pass;
 # press Ctrl+C to stop one. Set OGUN_BUILD_MAX_ATTEMPTS to a number to cap them again.
 BUILD_MAX_ATTEMPTS = int(os.environ.get("OGUN_BUILD_MAX_ATTEMPTS", "0") or 0)
+# Plugin builds: Research -> Plan -> Execute with a cap (owner's request 2026-11-14: 3 attempts, then ask the user to
+# clarify instead of 30+ attempt loops). KIT_PLUGIN_MAX_ATTEMPTS changes it; 0 = no limit.
+from ogun_core.kit.plugin_pipeline import PLUGIN_MAX_ATTEMPTS  # noqa: E402
 
 # System instructions
 SYSTEM_PROMPT = """You are Ogun, an autonomous technical coding engine and developer assistant.

@@ -8,5 +8,6 @@ Modules:
   cpu_topology   physical performance-core count (num_thread)
   gpu_route      hybrid chat routing: the CPU model only while the GPU is busy
   plugin_runner  isolated plugin runs + the GPU-import guard (requires_gpu)
+  plugin_pipeline  Research -> Plan -> Execute, reflection before retries, the 3-attempt cap + clarification
 """
 KIT_VERSION = "1.0.0"
