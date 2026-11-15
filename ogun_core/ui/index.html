@@ -141,6 +141,10 @@
     }
     .msg code { font-family: var(--mono); font-size: .9em; background: rgba(148,163,184,.12); padding: 1px 5px; border-radius: 4px; }
     .msg pre code { background: none; padding: 0; }
+    .msg-images { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+    .msg-images img { max-width: 320px; max-height: 320px; border-radius: 8px; cursor: zoom-in;
+                      border: 1px solid rgba(148,163,184,.25); }
+    .msg-images img.big { max-width: 100%; max-height: none; cursor: zoom-out; }
     .copy-btn {
         position: absolute; top: 6px; right: 6px; font-size: .72rem; padding: 3px 8px; border-radius: 6px; cursor: pointer;
         background: var(--panel-2); color: var(--text-dim); border: 1px solid var(--border); opacity: 0; transition: opacity .15s;
@@ -455,7 +459,22 @@
                 activityBox.querySelector("summary").textContent = `Worked through ${n} step${n === 1 ? "" : "s"}`;
             }
             activityBox = null;
-            addMsg("msg-ogun", renderText(ev.text));
+            const m = addMsg("msg-ogun", renderText(ev.text));
+            if (Array.isArray(ev.images) && ev.images.length) {
+                const box = document.createElement("div");
+                box.className = "msg-images";
+                for (const src of ev.images) {
+                    if (typeof src !== "string" || !/^data:image\/(png|jpeg|gif|webp);base64,/.test(src)) continue;
+                    const img = document.createElement("img");
+                    img.src = src;                       // data URIs only: nothing is fetched from anywhere
+                    img.alt = "Image from a tool";
+                    img.title = "Click to enlarge";
+                    img.addEventListener("click", () => img.classList.toggle("big"));
+                    box.appendChild(img);
+                }
+                m.appendChild(box);
+                scrollDown(true);
+            }
         } else if (ev.kind === "system") {
             if (activityBox) {
                 const n = activityBox.querySelector(".lines").children.length;

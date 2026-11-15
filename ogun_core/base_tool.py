@@ -7,6 +7,26 @@ define required metadata, and implement execute(**kwargs) returning a ToolResult
     "output": Any,
     "error_trace": str | None
 }
+
+Template (PEP 484 type hints; the docstrings and schema descriptions are what the chat model reads to choose and call
+the tool, so they must be precise):
+
+    class WordCount(BaseTool):
+        '''Count the words in a piece of text.'''
+        name = "word_count"
+        version = "1.0.0"
+        description = "Returns {'words': <int>} for the given text."
+        parameters_schema = {"type": "object",
+                             "properties": {"text": {"type": "string", "description": "The text to count."}},
+                             "required": ["text"]}
+        requires_gpu = False          # True only for tools that import torch/tensorflow/jax/diffusers/transformers
+
+        def execute(self, **kwargs: Any) -> ToolResult:
+            '''text (str): the text. Returns {'words': int}; an error when text is missing or not a string.'''
+            text = kwargs.get("text")
+            if not isinstance(text, str):
+                return ToolResult.error(error_trace="text must be a string")
+            return ToolResult.success(output={"words": len(text.split())})
 """
 from __future__ import annotations
 
@@ -95,6 +115,8 @@ class BaseTool(ABC):
         "properties": {},
         "required": [],
     }
+    # GPU work (torch, tensorflow, diffusers...) is allowed only when this is True; see kit/plugin_runner.py.
+    requires_gpu: bool = False
 
     def __init__(self, *args: Any, **kwargs: Any) -> None:
         if kwargs.get("name"):
@@ -152,13 +174,24 @@ class BaseTool(ABC):
             return res
         return {"type": "object", "properties": {}, "required": []}
 
+    def tool_description(self) -> str:
+        """What the chat model reads to pick this tool: `description`, then the class and execute() docstrings."""
+        import inspect
+        parts = [str(self.description or "").strip()]
+        for doc in (inspect.getdoc(type(self)) if type(self).__doc__ else "", inspect.getdoc(type(self).execute)
+                    if type(self).execute is not BaseTool.execute else ""):
+            doc = (doc or "").strip()
+            if doc and doc not in parts and not doc.startswith(("Abstract base class", "Execute the tool")):
+                parts.append(doc)
+        return " ".join(p for p in parts if p)[:1000]
+
     def to_tool_schema(self) -> Dict[str, Any]:
         """Convert the tool definition to the OpenAI/Ollama function calling schema."""
         return {
             "type": "function",
             "function": {
                 "name": self.name,
-                "description": self.description,
+                "description": self.tool_description(),
                 "parameters": self.get_parameters_schema(),
             },
         }

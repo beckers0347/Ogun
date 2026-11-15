@@ -388,6 +388,13 @@ class PluginManager:
         # 2. A plugin with a source file runs in its own process: a hang is killed at the timeout, a crash is a
         #    failed call (in a thread, a timed-out plugin kept running inside Ogun). OGUN_PLUGIN_ISOLATION=0 opts out.
         source = self._tool_files.get(normalize_plugin_name(name))
+        if timeout is None and source is not None and source.exists():
+            from ogun_core.kit.deps import HEAVY_TIMEOUT_S, is_heavy
+            try:
+                if is_heavy(source.read_text(encoding="utf-8")):
+                    timeout_sec = max(timeout_sec, HEAVY_TIMEOUT_S)
+            except OSError:
+                pass
         if source is not None and source.exists() and os.environ.get("OGUN_PLUGIN_ISOLATION", "1") != "0":
             from ogun_core.kit.plugin_runner import run_isolated
             res = run_isolated(self.base_dir, source, kwargs, timeout=timeout_sec, extra_paths=[str(OGUN_ROOT)])
@@ -436,6 +443,8 @@ class PluginManager:
         if not valid:
             return ToolResult.error(f"Plugin AST validation failed: {err}")
         _missing = plugin_shape_problems(code)
+        from ogun_core.kit.plugin_runner import gpu_import_problems
+        _missing += gpu_import_problems(code)
         if _missing:
             return ToolResult.error("Plugin AST validation failed: the plugin needs " + "; ".join(_missing)
                                     + ". Nothing was installed.")
@@ -480,7 +489,9 @@ class PluginManager:
         test_file.write_text(test_code, encoding="utf-8")
 
         # 3. Run isolated unit test
-        passed, test_output = self.run_plugin_test(test_file)
+        # Plugins on torch/diffusers/transformers... load large models: 30 s can never pass (see kit/deps.py).
+        from ogun_core.kit.deps import HEAVY_TIMEOUT_S, is_heavy
+        passed, test_output = self.run_plugin_test(test_file, timeout=HEAVY_TIMEOUT_S if is_heavy(code) else 30.0)
         if not passed:
             # Quarantine the failed candidate; restore the previous version if this was an update
             self.quarantine_dir.mkdir(parents=True, exist_ok=True)

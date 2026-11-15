@@ -12,8 +12,8 @@ ever blocks: acquiring writes a file, releasing deletes it, readers skip files w
 
 Settings (environment):
   KIT_GPU_LOCK=1          pin load options (default on; 0 = each app keeps its own tuning)
-  KIT_NUM_GPU=48          layers on the GPU            KIT_NUM_CTX=8192   context window
-  KIT_NUM_BATCH=512       prompt batch size            KIT_NUM_THREAD=12  CPU threads
+  KIT_NUM_GPU=49          layers on the GPU            KIT_NUM_CTX=8192   context window
+  KIT_NUM_BATCH=512       prompt batch size            KIT_NUM_THREAD=<performance cores> CPU threads
   KIT_LEASE_DIR=<dir>     lease directory (default %LOCALAPPDATA%/ollama_gpu_lease, or the temp dir)
 """
 from __future__ import annotations
@@ -27,7 +27,14 @@ import uuid
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
-DEFAULTS = {"num_gpu": 48, "num_ctx": 8192, "num_batch": 512, "num_thread": 12}
+# 49 = every layer, the output layer included. Measured 2026-11-14 (qwen2.5-coder:14b, 12 GB GPU): 48 layers left the
+# output layer on the CPU, 46 tok/s idle and 18.5 tok/s with the CPU busy; 49 layers 61 tok/s either way, for
+# 0.1 GB more VRAM (9.5 vs 9.4 GB).
+# num_thread: physical PERFORMANCE cores (cpu_topology): 12 on a Ryzen 9 5900X, 8 on an i9-13900K (8P + 16E);
+# E-cores and SMT siblings slow llama.cpp down. Every app computes the same value, so the pin still matches.
+from .cpu_topology import default_threads as _default_threads  # noqa: E402
+
+DEFAULTS = {"num_gpu": 49, "num_ctx": 8192, "num_batch": 512, "num_thread": _default_threads()}
 _ENV = {"num_gpu": "KIT_NUM_GPU", "num_ctx": "KIT_NUM_CTX", "num_batch": "KIT_NUM_BATCH", "num_thread": "KIT_NUM_THREAD"}
 
 
@@ -108,6 +115,22 @@ class Lease:
 
     def __exit__(self, *exc: Any) -> None:
         self.release()
+
+
+class held:
+    """`with held("studio", "3d"):` - a lease for the duration of a block (None-safe, never raises)."""
+
+    def __init__(self, app: str, purpose: str, model: str = "") -> None:
+        self.app, self.purpose, self.model, self.lease = app, purpose, model, None
+
+    def __enter__(self):
+        self.lease = acquire(self.app, self.purpose, self.model)
+        return self.lease
+
+    def __exit__(self, *exc):
+        if self.lease:
+            self.lease.release()
+        return False
 
 
 def acquire(app: str, purpose: str, model: str = "") -> Optional[Lease]:

@@ -238,7 +238,15 @@ All optional. Set them as environment variables before running `run_ogun.bat`.
 | `OGUN_KEEP_ALIVE` | `2m` | how long an idle model stays loaded |
 | `OGUN_UNLOAD_ON_EXIT` | `1` | set `0` to keep the model loaded after Ogun exits |
 | `OGUN_BUILD_MAX_ATTEMPTS` | `0` | `0` = plugin and tool builds retry until they pass; a number (e.g. `5`) caps them |
-| `OGUN_WEB_RESEARCH` | `0` | set `1` to let failing builds search the web (DuckDuckGo) for the error; see [Safety model](#safety-model) |
+| `OGUN_BUILD_RESEARCH` | `1` | plugin and tool builds search the web (DuckDuckGo) for how to use a library and for errors that keep coming back; `0` turns it off (the older name `OGUN_WEB_RESEARCH=0` works too); see [Safety model](#safety-model) |
+| `KIT_PIP_INSTALL` | `1` | plugin builds pip-install the packages a draft imports into Ogun's `.venv`; `0` turns it off |
+| `KIT_HEAVY_PLUGIN_TIMEOUT` | `1800` | seconds a plugin on torch/diffusers/transformers (large models) may take for its test and each run; other plugins get 30 |
+| `OGUN_CHAT_WEB` | `1` | answers may call the `web_search` tool for current information; `0` keeps chat offline |
+| `OGUN_BRAVE_API_KEY` | - | a [Brave Search API](https://brave.com/search/api/) key: full, current web results for `web_search` (without one: DuckDuckGo Instant Answers + Wikipedia) |
+| `OGUN_SEARXNG_URL` | - | your own SearXNG instance (e.g. `http://127.0.0.1:8888`) as a `web_search` backend |
+| `KIT_HYBRID_CHAT` | `1` | answers run on a smaller CPU model while the GPU is busy (another app's job, a plugin build, or not enough free VRAM); `0` = always the main model |
+| `KIT_CPU_CHAT_MODEL` | auto | the CPU model for those answers (default: the largest installed model of the same family that is smaller than the main one, e.g. `qwen2.5-coder:7b`) |
+| `KIT_MAX_THREADS` | `16` | upper limit for `num_thread`, which is the number of physical **performance** cores (E-cores and SMT threads are left out) |
 
 Fixed generation settings (in `ogun_core/config.py`): temperature 0.1, top_p 0.95, context 8192 tokens by default (auto-tuned to 4096-16384 for your machine, see above), stop token `<|im_end|>`. They are passed on **every** model call.
 
@@ -328,7 +336,7 @@ py -3.12 tests\run_all.py
 
 - **Writes are confined.** The security guard resolves every path (`..`, symlinks, case, network shares, look-alike folder names) and allows AI writes only under `plugins/custom_tools/`, `plugins/tests/` and `workspace/`. Ogun's own code (`ogun_core/`), `main.py`, the launchers, `training/` and `registry.json` are off limits to the AI.
 - **Plugins run with your user's permissions.** A plugin is Python code that executes on your machine. Ogun validates and tests it before mounting, but a test cannot prove that code is harmless. Read plugins before you trust them, and don't paste prompts from sources you don't trust.
-- **Local only.** The only network use is talking to your Ollama server and, if you run the data pipeline, downloading datasets from Hugging Face. Build research on the web is **off** unless you set `OGUN_WEB_RESEARCH=1`; when on, a failing build sends short search queries made from its error messages (e.g. `python TypeError: unsupported operand`) to DuckDuckGo.
+- **What uses the internet.** Answers may call `web_search` (DuckDuckGo Instant Answers, Wikipedia, and Brave/SearXNG when configured): it sends the search query, fetches only public http(s) pages (never localhost or your local network), caps downloads at 1.5 MB and never writes files; `OGUN_CHAT_WEB=0` turns it off. Plugin and tool builds (since 2026-11-14) research and execute instead of refusing: they send short search queries (a library name and the request's first words, or an error message such as `python TypeError: unsupported operand`) to DuckDuckGo, and **pip-install the packages a plugin imports** into Ogun's `.venv` (torch from PyTorch's CUDA index on an NVIDIA machine). The package names come from model-written code: Ogun refuses anything that isn't a plain package name, but a wrong or look-alike package name would still be installed. Turn these off with `OGUN_BUILD_RESEARCH=0` and `KIT_PIP_INSTALL=0`. The data pipeline downloads datasets from Hugging Face.
 
 ## Project layout
 

@@ -527,24 +527,22 @@ def test_json_value_type_oracle_catches_wrong_types_and_root_line():
             os.environ["BUG"] = old
 
 
-def test_web_research_is_off_unless_opted_in():
-    """Ogun promises to stay local, so build research must not touch the web by default."""
-    import os
+def test_build_research_is_on_by_default_and_can_be_turned_off(monkeypatch):
+    """Builds research on the web by default (owner's choice 2026-11-14); OGUN_BUILD_RESEARCH=0 turns it off."""
     from ogun_core import research
-    old = os.environ.pop("OGUN_WEB_RESEARCH", None)
-    try:
-        assert research.web_research_enabled() is False
-        with patch("urllib.request.urlopen", side_effect=AssertionError("network used while research is off")):
-            out = research.search_web("python TypeError")
-        assert out.startswith("Error:") and "OGUN_WEB_RESEARCH=1" in out, out
-        for val, want in (("1", True), ("true", True), ("0", False), ("off", False), ("", False)):
-            os.environ["OGUN_WEB_RESEARCH"] = val
-            assert research.web_research_enabled() is want, (val, want)
-    finally:
-        if old is None:
-            os.environ.pop("OGUN_WEB_RESEARCH", None)
-        else:
-            os.environ["OGUN_WEB_RESEARCH"] = old
+    monkeypatch.delenv("OGUN_BUILD_RESEARCH", raising=False)
+    monkeypatch.delenv("OGUN_WEB_RESEARCH", raising=False)
+    assert research.web_research_enabled() is True
+    monkeypatch.setenv("OGUN_BUILD_RESEARCH", "0")
+    with patch("urllib.request.urlopen", side_effect=AssertionError("network used while research is off")):
+        out = research.search_web("python TypeError")
+    assert out.startswith("Error:") and "OGUN_BUILD_RESEARCH=0" in out, out
+    for val, want in (("1", True), ("true", True), ("0", False), ("off", False), ("no", False)):
+        monkeypatch.setenv("OGUN_BUILD_RESEARCH", val)
+        assert research.web_research_enabled() is want, (val, want)
+    monkeypatch.delenv("OGUN_BUILD_RESEARCH")
+    monkeypatch.setenv("OGUN_WEB_RESEARCH", "0")                 # the older name still turns it off
+    assert research.web_research_enabled() is False
 
 
 def test_command_line_plugin_build_uses_no_limit_setting():

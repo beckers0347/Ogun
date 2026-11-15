@@ -261,6 +261,94 @@ def arbitrate_case(ask: Callable, request_text: str, case: Tuple[str, str, str])
             f"value ({expected}) is WRONG. Keep the tool. Fix that case in the test and output the complete "
             "corrected test as the second block.")
 
+# One compressed builder prompt for every app (2026-11-14 overhaul): code only, typed and documented tools, targeted
+# exception handling, edge-case tests. The app fills in its name and BaseTool import.
+_SAME_LOOP = """def same(a, b):  # numbers within rounding error are equal
+    if isinstance(a, dict) and isinstance(b, dict):
+        return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
+    if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
+        return abs(a - b) <= 1e-6 * max(1.0, abs(b))
+    return a == b
+CASES = [({"param": "valid"}, <expected output>), ({}, "error"), ({"param": None}, "error")]
+tool = <Class>()
+for kwargs, expected in CASES:
+    res = tool.execute(**kwargs)
+    ok = res.status == "error" if expected == "error" else (res.status == "success" and same(res.output, expected))
+    if not ok:
+        print(f"FAIL execute({kwargs}): expected {expected!r}, got {res.status} {res.output!r} {res.error_trace!r}",
+              file=sys.stderr)
+        sys.exit(1)
+print("PASS")"""
+
+
+def plugin_prompt(app: str, base_import: str) -> str:
+    """The plugin-builder system prompt. Reply = exactly two fenced python blocks, nothing else."""
+    return f"""Write a plugin tool for {app} (local assistant, Windows, Python 3.12). Reply with EXACTLY two fenced ```python blocks - the tool, then its test - and no other text.
+
+TOOL (plugins/custom_tools/<name>.py)
+- `{base_import}`; one class inheriting BaseTool, with a class docstring saying what it does.
+- Class attributes: `name` (snake_case str), `version = "1.0.0"`, `description` (one precise sentence: what it returns), `parameters_schema` (JSON Schema dict; every property has "type" and "description"; list "required").
+- `requires_gpu = True` only when the tool imports torch, tensorflow, jax, diffusers or transformers (GPU work); never otherwise.
+- `def execute(self, **kwargs: Any) -> ToolResult:` with a docstring naming each parameter and the output. Read parameters with kwargs.get(); test them with `is None` (an empty string is a value). Type-hint every function (PEP 484).
+- Return `ToolResult.success(output=...)` or `ToolResult.error(error_trace="...")`; never raise. Catch only the exceptions the code can raise (ValueError, TypeError, KeyError, OSError, json.JSONDecodeError, ...); never a bare `except:` or `except Exception`.
+- Real logic with the real library the job needs; no stubs, TODOs or faked results.
+
+TEST (plugins/tests/test_<name>.py, run as a script, no pytest)
+- First lines: `import sys`, `from pathlib import Path`, `sys.path.insert(0, str(Path(__file__).resolve().parents[2]))`; then `from plugins.custom_tools.<name> import <Class>`.
+- Cases: every example the request quotes; a missing required parameter (`{{}}`); `None` for a required parameter; a wrong type; malformed JSON for a parameter that takes JSON text; an empty string.
+- Expected values: only ones the request states, or computed with code from the inputs (e.g. {{"bmi": 90 / 1.75 ** 2}}); never hand-worked numbers, checksums or hashes. For a case that must fail use "error" (only `res.status` is checked).
+- Use this loop:
+```
+{_SAME_LOOP}
+```"""
+
+
+_BROAD = ("Exception", "BaseException")
+
+
+def broad_except_problems(code: str) -> list:
+    """`except:` / `except Exception` / `except BaseException` in tool code (targeted catching is required)."""
+    import ast as _ast
+    try:
+        tree = _ast.parse(code or "")
+    except SyntaxError:
+        return []
+    out = []
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.ExceptHandler):
+            names = ([] if node.type is None else
+                     [getattr(e, "id", getattr(e, "attr", "")) for e in
+                      (node.type.elts if isinstance(node.type, _ast.Tuple) else [node.type])])
+            if node.type is None or any(n in _BROAD for n in names):
+                label = "except:" if node.type is None else f"except {_ast.unparse(node.type)}"
+                out.append(f"line {node.lineno}: `{label}` - catch only the exceptions this code can raise "
+                           "(ValueError, TypeError, KeyError, OSError, json.JSONDecodeError, ...)")
+    return out
+
+
+def edge_case_problems(test_code: str) -> list:
+    """A test with a CASES list must include a missing-parameter case (`{}`) or a None case."""
+    import ast as _ast
+    try:
+        tree = _ast.parse(test_code or "")
+    except SyntaxError:
+        return []
+    cases = None
+    for node in _ast.walk(tree):
+        if isinstance(node, _ast.Assign) and any(getattr(t, "id", "") == "CASES" for t in node.targets) \
+                and isinstance(node.value, (_ast.List, _ast.Tuple)):
+            cases = node.value
+    if cases is None:
+        return []
+    for el in cases.elts:
+        if isinstance(el, _ast.Tuple) and el.elts and isinstance(el.elts[0], _ast.Dict):
+            d = el.elts[0]
+            if not d.keys or any(isinstance(v, _ast.Constant) and v.value is None for v in d.values):
+                return []
+    return ["the test has no edge case: add a missing required parameter ({}) and None for a required parameter, "
+            "both expecting \"error\""]
+
+
 def plugin_shape_problems(code: str) -> list:
     """What a plugin lacks to be callable: a BaseTool subclass with a `name` string, a `parameters_schema` dict and an
     `execute` method that returns ToolResult. Empty list when the shape is right.
@@ -302,4 +390,47 @@ def plugin_shape_problems(code: str) -> list:
         problems.append("an `execute(self, **kwargs)` method")
     if "ToolResult" not in (code or ""):
         problems.append("results returned as ToolResult.success(output=...) / ToolResult.error(error_trace=...)")
+    return problems
+
+
+def plugin_quality_problems(code: str) -> list:
+    """The template rules a GENERATED plugin must follow (the builders check them before the test runs; hand-written
+    plugins only need plugin_shape_problems to install): class and execute() docstrings, `-> ToolResult`, a type and a
+    description for every parameter (what the chat model reads to call the tool), targeted exception handling."""
+    import ast as _ast
+    try:
+        tree = _ast.parse(code or "")
+    except SyntaxError:
+        return []
+    classes = [n for n in tree.body if isinstance(n, _ast.ClassDef)
+               and any("BaseTool" in _ast.unparse(b) for b in n.bases)]
+    if not classes:
+        return []
+    cls = classes[0]
+    problems = []
+    if not _ast.get_docstring(cls):
+        problems.append("a class docstring saying what the tool does")
+    execute = next((n for n in cls.body if isinstance(n, (_ast.FunctionDef, _ast.AsyncFunctionDef))
+                    and n.name == "execute"), None)
+    if execute is not None:
+        if not _ast.get_docstring(execute):
+            problems.append("a docstring on execute() naming each parameter and the output")
+        if execute.returns is None or "ToolResult" not in _ast.unparse(execute.returns):
+            problems.append("the return annotation `-> ToolResult` on execute()")
+    schema = None
+    for n in cls.body:
+        target = (n.targets[0] if isinstance(n, _ast.Assign) and n.targets else
+                  n.target if isinstance(n, _ast.AnnAssign) else None)
+        if getattr(target, "id", "") == "parameters_schema":
+            schema = getattr(n, "value", None)
+    if isinstance(schema, _ast.Dict):
+        try:
+            props = (_ast.literal_eval(schema) or {}).get("properties") or {}
+        except ValueError:
+            props = {}
+        bad = [k for k, v in props.items() if not (isinstance(v, dict) and v.get("type") and v.get("description"))]
+        if bad:
+            problems.append("a \"type\" and a \"description\" for every parameters_schema property ("
+                            + ", ".join(bad[:5]) + ")")
+    problems += broad_except_problems(code)
     return problems

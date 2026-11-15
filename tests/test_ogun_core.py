@@ -653,7 +653,9 @@ def test_vram_toggle_reaches_every_chat_call() -> None:
             sys.modules["ollama"] = saved_mod
 
 
-def test_vram_commands() -> None:
+def test_vram_commands(monkeypatch, tmp_path) -> None:
+    # Ollama is faked here, so real leases must not count: a live Ogun job (as on 2026-11-14) blocked /vram free.
+    monkeypatch.setenv("KIT_LEASE_DIR", str(tmp_path))
     import urllib.request
     import ogun_core.config as cfg
     import ogun_core.engine as eng

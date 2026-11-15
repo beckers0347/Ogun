@@ -27,15 +27,19 @@ class Scripted:
     supports_structured = True
     model = "qwen2.5-coder:14b"
 
-    def __init__(self, plan, script, verdicts=None):
+    def __init__(self, plan, script, verdicts=None, kind="task"):
         self.plan, self.script, self.verdicts = plan, list(script), list(verdicts or [])
         self.seen, self.plan_calls, self.verdict_calls = [], 0, 0
+        self.kind, self.kind_calls = kind, 0          # the answer-or-task check (ogun_core/request_kind.py)
 
     def chat(self, messages, tools=None, options=None, format=None):
         props = (format or {}).get("properties", {}) if isinstance(format, dict) else {}
         if "steps" in props:
             self.plan_calls += 1
             return {"content": json.dumps(self.plan)}
+        if "kind" in props:
+            self.kind_calls += 1
+            return {"content": json.dumps({"kind": self.kind})}
         if "done" in props:
             self.verdict_calls += 1
             v = self.verdicts.pop(0) if self.verdicts else {"done": True, "missing": []}

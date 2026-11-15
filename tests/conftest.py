@@ -5,3 +5,6 @@ leave the model loaded. Tests that write leases point KIT_LEASE_DIR at their own
 import os
 
 os.environ.setdefault("KIT_GPU_LOCK", "0")
+# Plugin builds pip-install what a draft imports; a test run must never download anything (tests that check the
+# installer replace pip themselves).
+os.environ["KIT_PIP_INSTALL"] = "0"

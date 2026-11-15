@@ -100,7 +100,13 @@ class UIState:
             if self.busy:
                 return False
             self.busy, self.job, self.status, self.started_at = True, job, status, time.time()
+            self.images = []            # images the job's tools return, shown with its reply (ui/images.py)
             return True
+
+    def take_images(self) -> list:
+        with self.lock:
+            imgs, self.images = list(getattr(self, "images", []) or []), []
+            return imgs
 
     def end(self, status: str = "Ready") -> None:
         with self.lock:
@@ -156,7 +162,18 @@ def trace_tools(engine: Any, state: UIState) -> None:
 
     def traced(name: str, args: Any, *a: Any, **kw: Any) -> Any:
         state.add("activity", f"Running {name}({_short_args(args)})", tool=name)
-        return original(name, args, *a, **kw)
+        result = original(name, args, *a, **kw)
+        try:                          # a picture in the result (data URI, base64 field or image file) goes to the chat
+            from ogun_core.ui.images import MAX_IMAGES, find_images
+            found = find_images(str(result), HERE.parents[1], getattr(engine, "base_dir", None))
+            if found:
+                with state.lock:
+                    have = getattr(state, "images", None) or []
+                    state.images = (have + [u for u in found if u not in have])[:MAX_IMAGES]
+                state.add("activity", f"{name} returned {len(found)} image{'s' if len(found) != 1 else ''}")
+        except Exception:  # noqa: BLE001 - showing images is a convenience; the tool result is unchanged
+            pass
+        return result
 
     engine.dispatch_tool = traced
 
@@ -224,7 +241,14 @@ class OgunApp:
         def runner() -> None:
             try:
                 reply = work()
-                st.add("assistant", str(reply), job=job)
+                images = st.take_images()
+                try:                  # an image file the reply names (e.g. "saved to workspace/out.png")
+                    from ogun_core.ui.images import MAX_IMAGES, find_images
+                    images += [u for u in find_images(str(reply), HERE.parents[1],
+                                                      getattr(self.engine, "base_dir", None)) if u not in images]
+                except Exception:  # noqa: BLE001
+                    pass
+                st.add("assistant", str(reply), job=job, **({"images": images[:6]} if images else {}))
             except Exception as exc:
                 st.add("activity", traceback.format_exc()[-2000:])
                 st.add("error", f"{type(exc).__name__}: {exc}")

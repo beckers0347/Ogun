@@ -13,6 +13,10 @@ from typing import Any, Callable, List, Optional, Tuple
 from ogun_core.engine import CoreEngine
 from ogun_core.plugin_manager import PluginManager
 from ogun_core.quality import check_requirements_coverage, fit_feedback, research_build_failure
+from ogun_core.kit.deps import (AUTO_INSTALL_NOTE, DependencyGuard, cannot_build, fake_feedback, missing_from_output,
+                                missing_modules, packages_from_text)
+from ogun_core.kit.build_kit import edge_case_problems, plugin_prompt, plugin_quality_problems
+from ogun_core.kit.plugin_runner import gpu_import_problems
 from ogun_core.kit.build_kit import (  # noqa: F401 - shared helpers, re-exported
     BASE_TEMPERATURE,
     MAX_FIXES_PER_DRAFT,
@@ -41,6 +45,27 @@ def parse_code_blocks(text: str) -> List[str]:
     """Extract fenced python code blocks from text."""
     blocks = re.findall(r"```(?:python)?\s*([\s\S]*?)\s*```", text)
     return [b.strip() for b in blocks if b.strip()]
+
+
+def _research_how_to(engine: CoreEngine, request_text: str, packages: List[str]) -> str:
+    """Web examples of using the packages a build just installed ('' when build research is off or unavailable)."""
+    client = getattr(engine, "client", None)
+    if client is None or type(client).__module__ == "unittest.mock" or hasattr(client, "responses") \
+            or hasattr(client, "call_history"):
+        return ""
+    from ogun_core.research import search_web, web_research_enabled
+    if not web_research_enabled() or not packages:
+        return ""
+    words = " ".join(re.findall(r"[A-Za-z0-9]+", request_text or "")[:10])
+    print(f"[Ogun Plugin Builder] Researching how to use {', '.join(packages)}...", flush=True)
+    found = search_web(f"python {' '.join(packages[:3])} example {words}", 4)
+    return "" if found.startswith("Error") else f"WEB FINDINGS (how to use {', '.join(packages)}):\n{found}"
+
+
+def _install_failed_feedback(modules: List[str]) -> str:
+    return ("ModuleNotFoundError: the tool imports " + ", ".join(f"'{m}'" for m in modules) + ", and installing it "
+            "with pip failed (not a real package name, or the download failed). Use a different, real library for "
+            "this job.")
 
 
 def _research_plugin_failure(engine: CoreEngine, request_text: str, last_error: str, tool_code: str) -> str:
@@ -78,41 +103,9 @@ STAGE_MAX_TOKENS = 3072
 
 # Short build prompt (the long PLUGIN_BUILDER_PROMPT with its template made replies ~35% longer with no better pass rate
 # in the same measurement). Every step's prompt starts with it.
-STAGED_PROMPT = """You write a plugin tool for Ogun, a local assistant (Windows, Python 3.12).
-
-TOOL (saved as plugins/custom_tools/<name>.py)
-- `from ogun_core.base_tool import BaseTool, ToolResult`; one class inheriting BaseTool with class attributes `name` (snake_case str), `version` = "1.0.0", `description`, `parameters_schema` (JSON Schema dict).
-- `def execute(self, **kwargs) -> ToolResult`; read parameters with kwargs.get(). Return `ToolResult.success(output=...)` or `ToolResult.error(error_trace="...")`; never raise.
-- Real standard-library logic, no stubs or TODOs. An empty string is a value: test parameters with `is None`, never `if not value`.
-- Stream large files in chunks; catch OSError and return it as an error result.
-
-TEST (saved as plugins/tests/test_<name>.py, run as a script, no pytest)
-- First lines: `import sys`, `from pathlib import Path`, `sys.path.insert(0, str(Path(__file__).resolve().parents[2]))`; only then `from plugins.custom_tools.<name> import <the class the tool defines>`.
-- Cases as (kwargs, expected) pairs checked in one loop. For a case that must fail, check only `res.status == "error"`, never the message text. Use only expected values the request states or that you compute with code; never hand-calculate checksums, hashes or other numbers.
-- Check every example value the request quotes, valid and invalid, each as its own case.
-- Every assertion message names the input and the actual result. Print "PASS" and exit 0; on the first failure print the message to stderr and exit 1.
-
-- Use this loop (fill in the cases; "error" marks a case that must fail):
-  ```
-  def same(a, b):        # numbers within rounding error count as equal (-459.67 vs -459.66999999999996)
-      if isinstance(a, dict) and isinstance(b, dict):
-          return a.keys() == b.keys() and all(same(a[k], b[k]) for k in a)
-      if isinstance(a, (int, float)) and isinstance(b, (int, float)) and not isinstance(a, bool):
-          return abs(a - b) <= 1e-6 * max(1.0, abs(b))
-      return a == b
-  CASES = [({"param": "valid input"}, <expected output>), ({"param": "bad input"}, "error")]
-  for kwargs, expected in CASES:
-      res = tool.execute(**kwargs)
-      ok = res.status == "error" if expected == "error" else (res.status == "success" and same(res.output, expected))
-      if not ok:
-          print(f"FAIL execute({kwargs}): expected {expected!r}, got {res.status} {res.output!r} {res.error_trace!r}",
-                file=sys.stderr)
-          sys.exit(1)
-  print("PASS")
-  ```
-  `<expected output>` must be exactly what the tool returns as `output` (if it returns {"result": x}, expect {"result": x}).
-  Write expected numbers as Python expressions from the inputs (e.g. {"bmi": 90 / 1.75 ** 2}), never as a number you worked out yourself: hand-worked numbers were wrong in live builds (a BMI of 28.57 for 90 kg, 1.75 m).
-"""
+# The shared compressed builder prompt (kit/build_kit.plugin_prompt): code only, typed + documented tools, targeted
+# exceptions, edge-case tests.
+STAGED_PROMPT = plugin_prompt("Ogun", "from ogun_core.base_tool import BaseTool, ToolResult")
 
 
 def plugin_name_from_code(code: str) -> Optional[str]:
@@ -275,6 +268,10 @@ def _build_plugin_staged(
     waived: set = set()
     example_misses: dict = {}
     trace = _Trace()
+    # Packages a draft needs are installed (owner's choice 2026-11-14: research and execute, never say no); only
+    # packages that can't be installed at all end the build after a few tries (see kit/deps.py).
+    deps = DependencyGuard(local=("ogun_core", "plugins"))
+    pkg_note = AUTO_INSTALL_NOTE
 
     if unbounded:
         print("[Ogun Plugin Builder] No attempt limit: fixing until the plugin passes its test. Ctrl+C stops it.",
@@ -333,10 +330,35 @@ def _build_plugin_staged(
                         f"{request_text}\n"
                         "Output two fenced ```python code blocks: the tool, then the test."
                     )
+                    if pkg_note:
+                        stage1_prompt += f"\n\n{pkg_note}"
                     if research_notes:
                         stage1_prompt += f"\n\n{research_notes}"
                     _fresh_history()
                     reply1 = generate(engine, stage1_prompt, temperature)
+                    if cannot_build(reply1):
+                        # Not a reason to stop: install what the model says it needs, look up how to use it, redraft.
+                        _reason = cannot_build(reply1)
+                        _pk = packages_from_text(_reason)
+                        print(f"[Ogun Plugin Builder] The model says it needs {', '.join(_pk) or 'other packages'}: "
+                              "installing and researching them.", flush=True)
+                        _left = deps.ensure(_pk)
+                        if deps.stop():
+                            trace.end("missing_package", deps.stop_message(), tool_code, test_code)
+                            print(f"[Ogun Plugin Builder] {deps.stop_message()}", flush=True)
+                            return False, f"[FAIL] {deps.stop_message()}", plugin_name
+                        _how = _research_how_to(engine, request_text, _pk)
+                        _ready = [p for p in _pk if p not in _left]
+                        last_error = ((f"{', '.join(_ready)} {'is' if len(_ready) == 1 else 'are'} installed now. "
+                                       if _ready else "")
+                                      + f"Do not answer CANNOT_BUILD ({_reason[:200]}): build the real plugin with "
+                                      "the libraries it needs (missing ones are installed automatically).")
+                        # The redraft prompt carries research notes, not the last failure: the news goes there.
+                        research_notes = last_error + (f"\n{_how}" if _how else "")
+                        have_stage1, tool_code, test_code = False, "", ""
+                        _note_failure(errors_seen, attempt, of_total, last_error)
+                        trace.end("cannot_build", last_error, tool_code, test_code)
+                        continue
                     blocks1 = parse_code_blocks(reply1)
 
                     if len(blocks1) >= 2:
@@ -392,6 +414,7 @@ def _build_plugin_staged(
                         + (f"{verdict}\n" if verdict else (f"{TEST_SUSPECT_NOTE}\n" if suspect_test
                                                             else (f"{STUCK_NOTE}\n" if streak >= 2 else "")))
                         + (f"{fit_feedback(research_notes, 1500)}\n" if research_notes else "")
+                        + (f"{pkg_note}\n" if pkg_note else "")
                         + "=== HOW TO FIX ===\n"
                         "Find the failing check above and the input it uses. If that check matches the plugin "
                         "request, the TOOL is wrong: change the tool so it handles that input. Only change the test "
@@ -402,6 +425,29 @@ def _build_plugin_staged(
                     )
                     _fresh_history()
                     fix_reply = generate(engine, correction_prompt, temperature)
+                    if cannot_build(fix_reply):
+                        # Not a reason to stop: install what the model says it needs, look up how to use it, redraft.
+                        _reason = cannot_build(fix_reply)
+                        _pk = packages_from_text(_reason)
+                        print(f"[Ogun Plugin Builder] The model says it needs {', '.join(_pk) or 'other packages'}: "
+                              "installing and researching them.", flush=True)
+                        _left = deps.ensure(_pk)
+                        if deps.stop():
+                            trace.end("missing_package", deps.stop_message(), tool_code, test_code)
+                            print(f"[Ogun Plugin Builder] {deps.stop_message()}", flush=True)
+                            return False, f"[FAIL] {deps.stop_message()}", plugin_name
+                        _how = _research_how_to(engine, request_text, _pk)
+                        _ready = [p for p in _pk if p not in _left]
+                        last_error = ((f"{', '.join(_ready)} {'is' if len(_ready) == 1 else 'are'} installed now. "
+                                       if _ready else "")
+                                      + f"Do not answer CANNOT_BUILD ({_reason[:200]}): build the real plugin with "
+                                      "the libraries it needs (missing ones are installed automatically).")
+                        # The redraft prompt carries research notes, not the last failure: the news goes there.
+                        research_notes = last_error + (f"\n{_how}" if _how else "")
+                        have_stage1, tool_code, test_code = False, "", ""
+                        _note_failure(errors_seen, attempt, of_total, last_error)
+                        trace.end("cannot_build", last_error, tool_code, test_code)
+                        continue
                     blocks = parse_code_blocks(fix_reply)
                     if len(blocks) >= 2:
                         tool_code, test_code = blocks[0], blocks[1]
@@ -440,6 +486,40 @@ def _build_plugin_staged(
                 print(f"[Ogun Plugin Builder] Attempt {attempt}{of_total} returned the same code again; "
                       "retrying with more variation.", flush=True)
                 trace.end("same_code", last_error, tool_code, test_code)
+                continue
+
+            # GPU libraries only with requires_gpu = True, and only then are they installed (2026-11-14 overhaul).
+            _gpu = gpu_import_problems(tool_code) + plugin_quality_problems(tool_code)
+            _edge = edge_case_problems(test_code)
+            if _gpu or _edge:
+                last_error = "Fix before the test can run: " + "; ".join(_gpu + _edge)
+                _note_failure(errors_seen, attempt, of_total, last_error)
+                trace.end("guard", last_error, tool_code, test_code)
+                continue
+
+            # Packages the draft imports are installed before its test runs (live: 53 attempts in 83 minutes failed
+            # on PIL/requests that nothing installed). Only a package pip can't install is fed back as a failure.
+            _need = missing_modules(tool_code, deps.local)
+            if _need:
+                print(f"[Ogun Plugin Builder] The plugin needs {', '.join(_need)}: installing.", flush=True)
+                _left = deps.ensure(_need)
+                if _left:
+                    if deps.stop():
+                        trace.end("missing_package", deps.stop_message(), tool_code, test_code)
+                        print(f"[Ogun Plugin Builder] {deps.stop_message()}", flush=True)
+                        return False, f"[FAIL] {deps.stop_message()}", plugin_name
+                    last_error = _install_failed_feedback(_left)
+                    _note_failure(errors_seen, attempt, of_total, last_error)
+                    trace.end("missing_package", last_error, tool_code, test_code)
+                    continue
+                research_notes = _research_how_to(engine, request_text, _need) or research_notes
+            # A draft that only pretends to do the work must never be installed. Live 2026-11-14: a "text to image"
+            # plugin returning a fixed example.com URL passed its own test and was registered.
+            _fake = deps.check_fake(tool_code, test_code)
+            if _fake:
+                last_error = fake_feedback(_fake)
+                _note_failure(errors_seen, attempt, of_total, last_error)
+                trace.end("fake_result", last_error, tool_code, test_code)
                 continue
 
             # The test must try every example the request quotes (they are the user's own acceptance cases).
@@ -495,6 +575,11 @@ def _build_plugin_staged(
                     plugin_name,
                 )
             last_error = res.error_trace or "Subprocess unit test execution failed."
+            _gone = missing_from_output(last_error, deps.local)          # an import the static check didn't see
+            if _gone and deps.ensure(_gone) and deps.stop():
+                trace.end("missing_package", last_error, tool_code, test_code)
+                print(f"[Ogun Plugin Builder] {deps.stop_message()}", flush=True)
+                return False, f"[FAIL] {deps.stop_message()}", plugin_name
             _failed_case = disputed_case(last_error)
             if _failed_case:
                 case_fails[_failed_case] = case_fails.get(_failed_case, 0) + 1

@@ -19,7 +19,7 @@ TASK = "Fix the failing test in workspace/calc/test_calc.py without changing the
 
 def _ollama_prompt_tokens(messages):
     body = {"model": MODEL, "messages": messages, "stream": False,
-            "options": {"num_predict": 1, "num_gpu": 48, "num_ctx": 8192, "num_batch": 512, "num_thread": 12}}
+            "options": {"num_predict": 1, "num_gpu": 49, "num_ctx": 8192, "num_batch": 512, "num_thread": 12}}
     req = urllib.request.Request("http://127.0.0.1:11434/api/chat", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json"})
     return json.loads(urllib.request.urlopen(req, timeout=300).read())["prompt_eval_count"]

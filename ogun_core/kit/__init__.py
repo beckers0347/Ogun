@@ -4,5 +4,9 @@ Modules:
   gpu_lease      pinned Ollama load options + a cross-process model lease
   plugin_intent  build-vs-update interpretation of loosely worded plugin requests
   build_kit      staged plugin-builder helpers (test normalization, retry policy, disputed-case handling, shape check)
+  deps           what plugins import; installs missing packages; rejects faked results
+  cpu_topology   physical performance-core count (num_thread)
+  gpu_route      hybrid chat routing: the CPU model only while the GPU is busy
+  plugin_runner  isolated plugin runs + the GPU-import guard (requires_gpu)
 """
 KIT_VERSION = "1.0.0"

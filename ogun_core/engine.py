@@ -52,7 +52,10 @@ from ogun_core.plugin_manager import PluginManager
 from ogun_core.security import PathSecurityGuard
 from ogun_core.toolcalls import parse_tool_calls
 
+from ogun_core.research import WEB_SEARCH_SCHEMA  # noqa: E402
+
 BUILTIN_TOOL_SCHEMAS = [
+    WEB_SEARCH_SCHEMA,
     {
         "type": "function",
         "function": {
@@ -224,7 +227,9 @@ class OllamaClient:
 
         `format`: a JSON schema (or "json"); Ollama compiles it into a decoding grammar, so the reply is JSON that
         matches it."""
-        overrides = options or {}
+        overrides = dict(options or {})
+        # A per-call model ("_model"): chat moves to a small CPU model while the GPU is busy (kit/gpu_route.py).
+        model = overrides.pop("_model", None) or self.model
         options = llm_options(**overrides)
         eff_timeout = self.get_effective_timeout()
         use_stream = bool(stream or on_token is not None)
@@ -236,7 +241,7 @@ class OllamaClient:
 
             client = ollama.Client(host=self.host, timeout=eff_timeout)
             kwargs: Dict[str, Any] = {
-                "model": self.model,
+                "model": model,
                 "messages": messages,
                 "options": options,
                 "keep_alive": eff_keep_alive,
@@ -281,7 +286,7 @@ class OllamaClient:
 
         # Fallback to stdlib urllib
         payload: Dict[str, Any] = {
-            "model": self.model,
+            "model": model,
             "messages": messages,
             "options": options,
             "keep_alive": eff_keep_alive,
@@ -578,6 +583,9 @@ class CoreEngine:
                 return res_str
             elif name == "list_plugins":
                 return json.dumps(list_plugins(self.plugin_manager))
+            elif name == "web_search":
+                from ogun_core.research import web_search
+                return web_search(str(args.get("query", "")), int(args.get("max_results") or 5))
             else:
                 # Dynamic plugin execution
                 res = self.plugin_manager.execute_plugin(name=name, **args)
@@ -594,6 +602,66 @@ class CoreEngine:
         finally:
             if lease:
                 lease.release()
+
+    def _chat_route(self) -> Dict[str, Any]:
+        """Extra options for a chat answer: the small CPU model while the GPU is busy, else {} (kit/gpu_route.py)."""
+        if not isinstance(self.client, OllamaClient):
+            return {}
+        try:
+            from ogun_core.config import OLLAMA_HOST, get_hardware_profile
+            from ogun_core.kit.gpu_route import choose_chat
+            need = float((get_hardware_profile() or {}).get("est_vram_gb") or 9.0)
+            route = choose_chat(self.client.model, need, OLLAMA_HOST)
+        except Exception:  # noqa: BLE001 - routing is an optimization; the GPU model always works
+            return {}
+        if route.on_cpu:
+            print(f"[Ogun] {route.reason}", flush=True)
+            return {"_model": route.model, **route.options}
+        return {}
+
+    def _answer_directly(self, user_text: str) -> str:
+        """The reply to a question (see ogun_core/request_kind.py): no file tools, only web_search for current
+        information, on the CPU model while the GPU is busy."""
+        from ogun_core.request_kind import answer_prompt
+        from ogun_core.research import WEB_SEARCH_SCHEMA, chat_web_enabled, web_search
+        web = chat_web_enabled()
+        history = [m for m in self.messages[1:] if m.get("role") in ("user", "assistant")
+                   and isinstance(m.get("content"), str) and m.get("content") and not m.get("tool_calls")][-6:]
+        msgs = ([{"role": "system", "content": answer_prompt(web)}]
+                + [{"role": m["role"], "content": m["content"][:2000]} for m in history]
+                + [{"role": "user", "content": user_text}])
+        options = {"temperature": 0.3, "top_p": 0.9, "num_predict": 1200, **self._chat_route()}
+        tools = [WEB_SEARCH_SCHEMA] if web else None
+        reply: Dict[str, Any] = {}
+        for _round in range(4):
+            reply = self._chat_retry(msgs, tools=tools, options=options) or {}
+            calls = reply.get("tool_calls") or []
+            if not calls or not tools:
+                break
+            msgs.append({"role": "assistant", "content": reply.get("content") or "", "tool_calls": calls})
+            for call in calls[:3]:
+                fn = call.get("function", {}) if isinstance(call, dict) else getattr(call, "function", None)
+                name = fn.get("name") if isinstance(fn, dict) else getattr(fn, "name", "")
+                args = fn.get("arguments") if isinstance(fn, dict) else getattr(fn, "arguments", {})
+                if isinstance(args, str):
+                    try:
+                        args = json.loads(args)
+                    except ValueError:
+                        args = {"query": args}
+                args = args if isinstance(args, dict) else {}
+                if name == "web_search":
+                    print(f"[Ogun] Searching the web: {str(args.get('query', ''))[:80]}", flush=True)
+                    out = web_search(str(args.get("query", "")), int(args.get("max_results") or 5))
+                else:
+                    out = f"Unknown tool '{name}': only web_search is available for answers."
+                msgs.append({"role": "tool", "content": out[:6000]})
+            if _round == 2:
+                tools = None                     # the last round must answer in words
+        content = (reply.get("content") or "").strip() or "I don't have an answer to that."
+        self.messages.append({"role": "user", "content": user_text})
+        self.messages.append({"role": "assistant", "content": content})
+        self.last_turn_status = {"status": "success", "task": user_text, "error": ""}
+        return content
 
     def _run_turn(self, user_text: str, max_rounds: int = 10) -> str:
         """Run an agentic conversational turn with tool execution loop and honesty verification."""
@@ -743,6 +811,33 @@ class CoreEngine:
                     "error": f"Request timed out after {eff_timeout:.0f}s",
                 }
                 return err_msg
+
+        # A question is answered in words; only work on files/code/programs goes to the tool planner. Live 2026-11-14:
+        # a stock-diversification question was planned as a coding job (a script, its test and a .txt explanation).
+        if _routing_on:
+            from ogun_core.request_kind import request_kind
+            _ask = None
+            if getattr(self.client, "supports_structured", False):
+                from ogun_core import turn_controller as _tc
+                _ask = lambda prompt, schema: _tc._structured(self, prompt, schema, "verdict", 20)  # noqa: E731
+            try:
+                _projects = sorted(p.name for p in (self.base_dir / "workspace").iterdir()
+                                   if p.is_dir() and not p.name.startswith("."))[:40]
+            except OSError:
+                _projects = []
+            _context = ("Projects in the user's workspace: " + ", ".join(_projects)) if _projects else ""
+            _tools = []
+            if self.plugin_manager:
+                try:
+                    _tools = [(t.name, t.tool_description() if hasattr(t, "tool_description") else t.description)
+                              for t in self.plugin_manager._active_tools.values()]
+                except Exception:  # noqa: BLE001
+                    _tools = []
+            if _tools:
+                _context += ("\n" if _context else "") + "Installed tools: " + "; ".join(
+                    f"{n} ({(d or '')[:80]})" for n, d in _tools[:30])
+            if request_kind(effective_user_text, _ask, _context, tools=_tools) == "answer":
+                return self._answer_directly(effective_user_text)
 
         self.messages.append({"role": "user", "content": effective_user_text})
         self.messages = self.context_manager.prune_history(self.messages)

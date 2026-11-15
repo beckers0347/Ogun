@@ -23,9 +23,9 @@ def test_vendored_kit_matches_its_manifest():
 
 def test_pinned_options_are_shared_and_configurable(monkeypatch):
     monkeypatch.setenv("KIT_GPU_LOCK", "1")
-    assert gpu_lease.pinned_options() == {"num_gpu": 48, "num_ctx": 8192, "num_batch": 512, "num_thread": 12}
-    monkeypatch.setenv("KIT_NUM_GPU", "49")
-    assert gpu_lease.pinned("num_gpu") == 49
+    assert gpu_lease.pinned_options() == {"num_gpu": 49, "num_ctx": 8192, "num_batch": 512, "num_thread": 12}
+    monkeypatch.setenv("KIT_NUM_GPU", "48")
+    assert gpu_lease.pinned("num_gpu") == 48
     monkeypatch.setenv("KIT_GPU_LOCK", "0")
     assert gpu_lease.pinned("num_gpu") is None
 
@@ -34,7 +34,7 @@ def test_app_sends_the_pinned_options_when_locked(monkeypatch):
     monkeypatch.setenv("KIT_GPU_LOCK", "1")
     from ogun_core import config
     opts = config.llm_options()
-    assert (opts["num_gpu"], opts["num_ctx"], opts["num_batch"], opts["num_thread"]) == (48, 8192, 512, 12)
+    assert (opts["num_gpu"], opts["num_ctx"], opts["num_batch"], opts["num_thread"]) == (49, 8192, 512, 12)
     from ogun_core import autotune
     assert autotune.refresh("http://127.0.0.1:1", "m", force=True) is None   # no re-tuning while pinned
 

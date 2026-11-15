@@ -292,6 +292,10 @@ Always ensure your code is syntactically valid and completely avoids placeholder
 - Test Entry Point Guard: Unit test files must always end with `if __name__ == '__main__': unittest.main()`.
 - Thorough Testing: Author tests that assert real behavior, duplicate grouping by content (not directory), wasted disk space calculations ((count - 1) * file_size), boundary thresholds, and edge cases.
 - Truthful Execution: Never claim files were saved or tests passed unless you executed the real tool calls (`write_file`, `run_python_test`) and they succeeded.
+
+### Tools (never refuse what a tool can do):
+You have access to dynamic tools. If a user asks you to perform an action and you have a tool for it, you MUST use the tool. Do not rely on your base training limitations to refuse tasks you can solve via tools.
+Installed plugins appear in your tool list as soon as they are built; `web_search` gives you current information from the web.
 """
 
 PLUGIN_BUILDER_PROMPT = """You are an expert Python engineer authoring a dynamic plugin for Ogun.

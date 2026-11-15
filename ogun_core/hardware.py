@@ -65,6 +65,7 @@ class HardwareInfo:
     gpu: Optional[GpuInfo]   # Primary compute GPU or None
     probe_seconds: float     # Execution time spent probing hardware
     notes: List[str]         # Diagnostic telemetry notes and fallback notices
+    cpu_perf_cores: int = 0  # Physical PERFORMANCE cores (Intel P-cores / Apple perf cluster); 0 = unknown -> physical
 
 
 @dataclass(frozen=True)
@@ -579,6 +580,15 @@ def _probe_apple_silicon(sys_os: str, arch: str, cpu_name: str, ram_total_gb: fl
     return None
 
 
+def _perf_cores(physical: int) -> int:
+    """Physical performance cores (kit/cpu_topology: Windows efficiency classes, Linux sysfs, macOS perflevel0)."""
+    try:
+        from ogun_core.kit.cpu_topology import perf_cores
+        return max(1, min(int(perf_cores()), int(physical) or 1))
+    except Exception:  # noqa: BLE001
+        return int(physical) or 1
+
+
 def probe_hardware(timeout: float = 4.0) -> HardwareInfo:
     """Discover host hardware configuration safely without raising exceptions."""
     start_t = time.perf_counter()
@@ -668,6 +678,7 @@ def probe_hardware(timeout: float = 4.0) -> HardwareInfo:
         arch=sys_arch,
         cpu_name=cpu_name,
         cpu_physical=physical,
+        cpu_perf_cores=_perf_cores(physical),
         cpu_logical=logical,
         isa=isa,
         ram_total_gb=ram_total,
@@ -992,7 +1003,9 @@ def auto_configure(
     num_ctx = max(4096, min(16384, min(model.native_ctx, (num_ctx // 1024) * 1024)))
 
     # 4. Total units and KV cache calculation (supports quantized KV cache q8_0 / q4_0)
-    kv_cache_type = str(overrides.get("kv_cache_type") or os.environ.get("OLLAMA_KV_CACHE_TYPE") or "fp16").strip().lower()
+    # q8_0 is what run_ogun.bat starts Ollama with (OLLAMA_KV_CACHE_TYPE, with flash attention): half the KV memory of
+    # fp16, which matters most when the cache sits in system RAM and every token reads it over the memory bus.
+    kv_cache_type = str(overrides.get("kv_cache_type") or os.environ.get("OLLAMA_KV_CACHE_TYPE") or "q8_0").strip().lower()
     if overrides.get("compact_ctx") and "ctx" not in overrides and target_ctx is None:
         if hw.gpu and not hw.gpu.unified_memory and hw.gpu.vram_free_gb < 8.5:
             num_ctx = 6144
@@ -1080,13 +1093,13 @@ def auto_configure(
         fits_ram = (est_ram_gb <= max(0.0, hw.ram_available_gb - 2.0))
         fits = fits_vram and fits_ram
 
-    # 10. Thread allocation
-    # Note on Intel hybrid architecture: cpu_physical includes efficiency cores.
+    # 10. Thread allocation: physical PERFORMANCE cores only. On a hybrid CPU (8P + 16E) threads on E-cores hold back
+    # every matrix step and thrash the shared cache, and SMT siblings add nothing to this memory-bound work.
     if "threads" in overrides:
         num_thread = max(1, min(32, int(overrides["threads"])))
     else:
-        phys = max(1, min(hw.cpu_physical, 32))
-        num_thread = min(phys, 8) if mode == "gpu" else phys
+        perf = max(1, min(getattr(hw, "cpu_perf_cores", 0) or hw.cpu_physical, 32))
+        num_thread = min(perf, 8) if mode == "gpu" else perf
 
     # 11. Warnings generation and installed model fallback
     warnings: List[str] = []
@@ -1200,6 +1213,13 @@ def auto_configure(
 # Diagnostic Banner & Serialization
 # -----------------------------------------------------------------------------
 
+def _core_label(hw: HardwareInfo) -> str:
+    perf = getattr(hw, "cpu_perf_cores", 0) or hw.cpu_physical
+    if perf < hw.cpu_physical:
+        return f"{perf}P+{hw.cpu_physical - perf}E"
+    return f"{hw.cpu_physical}C"
+
+
 def format_banner(
     hw: HardwareInfo,
     profile: ExecutionProfile,
@@ -1223,7 +1243,7 @@ def format_banner(
         "======================================================================",
         "                     OGUN HARDWARE PROFILE & RUNTIME",
         "======================================================================",
-        f"  CPU:        {hw.cpu_name} ({hw.cpu_physical}C / {hw.cpu_logical}T, {isa_str})",
+        f"  CPU:        {hw.cpu_name} ({_core_label(hw)} / {hw.cpu_logical}T, {isa_str})",
         f"  System RAM: {hw.ram_total_gb:.1f} GB Total | {hw.ram_available_gb:.1f} GB Available",
     ]
 

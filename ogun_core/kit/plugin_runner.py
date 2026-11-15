@@ -23,6 +23,39 @@ from typing import Any, Dict, List, Optional
 
 _MARK = "<<<PLUGIN_RESULT>>>"
 
+# Libraries that put work (and gigabytes) on the GPU. A plugin may import them only when its class says
+# `requires_gpu = True`: an ordinary tool must not take VRAM from the model or a 3D/image job behind the user's back.
+GPU_MODULES = {"torch", "tensorflow", "jax", "jaxlib", "cupy", "diffusers", "transformers", "accelerate", "xformers",
+               "keras", "tensorrt", "pycuda", "onnxruntime", "sentence_transformers", "ultralytics", "whisper", "vllm",
+               "llama_cpp", "bitsandbytes"}
+
+
+def requires_gpu(code: str) -> bool:
+    """True when a BaseTool class in `code` sets `requires_gpu = True`."""
+    import ast
+    try:
+        tree = ast.parse(code or "")
+    except SyntaxError:
+        return False
+    for cls in (n for n in tree.body if isinstance(n, ast.ClassDef)):
+        for n in cls.body:
+            target = (n.targets[0] if isinstance(n, ast.Assign) and n.targets else
+                      n.target if isinstance(n, ast.AnnAssign) else None)
+            if getattr(target, "id", "") == "requires_gpu" and isinstance(getattr(n, "value", None), ast.Constant):
+                return n.value.value is True
+    return False
+
+
+def gpu_import_problems(code: str) -> List[str]:
+    """GPU libraries imported by a plugin that does not declare `requires_gpu = True` (empty list = fine)."""
+    from .deps import imported_modules
+    used = sorted(m for m in imported_modules(code) if m in GPU_MODULES)
+    if used and not requires_gpu(code):
+        return [f"imports {', '.join(used)} (GPU work) without `requires_gpu = True` on the class: a standard tool may "
+                "not use the GPU. Either drop the GPU library or, if the job really needs the GPU, set "
+                "`requires_gpu = True`."]
+    return []
+
 # The child: import the plugin file as plugins.custom_tools.<stem>, call execute(**kwargs), print the result as JSON.
 _CHILD = r'''
 import importlib.util, inspect, json, sys, traceback
@@ -73,6 +106,27 @@ def _kill_tree(proc: subprocess.Popen) -> None:
 
 def run_isolated(app_root: Path, plugin_file: Path, kwargs: Dict[str, Any], timeout: float = 30.0,
                  extra_paths: Optional[List[str]] = None) -> Dict[str, Any]:
+    try:
+        source = Path(plugin_file).read_text(encoding="utf-8")
+    except OSError:
+        source = ""
+    blocked = gpu_import_problems(source)
+    if blocked:                       # checked again before every run: a file edited after install can't slip through
+        return {"status": "error", "output": None, "error_trace": "Refused to run: the plugin " + blocked[0]}
+    if requires_gpu(source):
+        # A GPU plugin holds the shared lease while it runs, so chat in any app moves to the CPU meanwhile.
+        from .gpu_lease import acquire
+        lease = acquire("plugin", "gpu plugin " + Path(plugin_file).stem)
+        try:
+            return _run_child(app_root, plugin_file, kwargs, timeout, extra_paths)
+        finally:
+            if lease:
+                lease.release()
+    return _run_child(app_root, plugin_file, kwargs, timeout, extra_paths)
+
+
+def _run_child(app_root: Path, plugin_file: Path, kwargs: Dict[str, Any], timeout: float,
+               extra_paths: Optional[List[str]]) -> Dict[str, Any]:
     env = dict(os.environ, PYTHONIOENCODING="utf-8", PYTHONUTF8="1")
     paths = [str(app_root)] + list(extra_paths or []) + ([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])
     env["PYTHONPATH"] = os.pathsep.join(paths)

@@ -300,11 +300,13 @@ def test_f5_self_correction_fails_then_fixes() -> None:
         bad_tool = """```python
 from ogun_core.base_tool import BaseTool, ToolResult
 class AdderTool(BaseTool):
+    '''Add numbers.'''
     name: str = "adder_tool"
     version: str = "1.0.0"
     description: str = "Add numbers"
     parameters_schema: dict = {"type": "object"}
-    def execute(self, **kwargs):
+    def execute(self, **kwargs) -> ToolResult:
+        '''No parameters. Returns {"res": 42}.'''
         return ToolResult.success(output={"res": 42})
 ```"""
         bad_test = """```python
@@ -316,11 +318,13 @@ this is invalid python syntax syntax !!!
         good_tool = """```python
 from ogun_core.base_tool import BaseTool, ToolResult
 class AdderTool(BaseTool):
+    '''Add numbers.'''
     name: str = "adder_tool"
     version: str = "1.0.0"
     description: str = "Add numbers"
     parameters_schema: dict = {"type": "object"}
-    def execute(self, **kwargs):
+    def execute(self, **kwargs) -> ToolResult:
+        '''No parameters. Returns {"res": 42}.'''
         return ToolResult.success(output={"res": 42})
 ```"""
         good_test = """```python
