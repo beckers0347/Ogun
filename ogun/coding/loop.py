@@ -16,14 +16,14 @@ import sys
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
-from typing import Protocol
 
+from ogun.core.edits import Patcher, parse_blocks
+from ogun.core.llm_client import ChatModel
 from ogun.core.types import CodingOutcome, Message
 from ogun.core.workspace import Workspace
 
 from . import prompts
 from .events import Cancelled, EventSink, LoopEvent, Step
-from .patcher import Patcher, parse_blocks
 from .repo_map import RepoMap
 
 TEMPERATURES: tuple[float, ...] = (0.2, 0.3, 0.45)
@@ -37,10 +37,6 @@ def split_command(cmd: str) -> list[str]:
     if sys.platform != "win32":
         return shlex.split(cmd)
     return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in shlex.split(cmd, posix=False)]
-
-
-class ChatModel(Protocol):
-    def chat(self, messages: Sequence[Message], temperature: float = 0.2) -> str: ...
 
 
 @dataclass

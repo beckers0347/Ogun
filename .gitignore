@@ -48,3 +48,6 @@ desktop.ini
 
 # Per-machine hardware profile written by the startup auto-tuner
 config/
+
+# Ogun runtime state (self-evolution log, run logs)
+.ogun/

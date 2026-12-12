@@ -1,4 +1,7 @@
-"""SEARCH/REPLACE patch engine: exact-match only, all-or-nothing, with rollback."""
+"""SEARCH/REPLACE edit engine: exact-match only, all-or-nothing, with rollback.
+
+Lives in core because every layer that changes files uses it: the coding loop for
+user tasks and the reasoning layer for user-approved self-upgrades."""
 
 from __future__ import annotations
 
@@ -6,8 +9,8 @@ import difflib
 import re
 from dataclasses import dataclass
 
-from ogun.core.types import PatchResult
-from ogun.core.workspace import Workspace, WorkspaceError
+from .types import PatchResult
+from .workspace import Workspace, WorkspaceError
 
 _BLOCK = re.compile(
     r"^(?P<path>[^\n]*?)\s*\n(?:```[^\n]*\n)?<{7} SEARCH[ \t]*\n(?P<search>.*?)^={7}[ \t]*\n"
@@ -85,30 +88,40 @@ class Patcher:
             return PatchResult(ok=False, error="No SEARCH/REPLACE blocks found in the response.")
         return self.apply(blocks)
 
-    def apply(self, blocks: list[EditBlock]) -> PatchResult:
-        # Phase 1: compute every new file in memory. Nothing touches disk on error.
+    def preview(self, blocks: list[EditBlock]) -> tuple[dict[str, str], dict[str, str | None], str]:
+        """Compute every resulting file in memory without writing.
+
+        Returns (new contents, original contents or None for new files, error). On
+        error the first two are empty."""
         pending: dict[str, str] = {}
         originals: dict[str, str | None] = {}
         for b in blocks:
             try:
                 exists = self.ws.exists(b.path)
             except WorkspaceError as exc:
-                return PatchResult(ok=False, error=str(exc))
+                return {}, {}, str(exc)
             if b.path not in pending:
                 originals[b.path] = self.ws.read(b.path) if exists else None
                 pending[b.path] = originals[b.path] or ""
             current = pending[b.path]
             if not b.search.strip():
                 if originals[b.path] is not None and current.strip():
-                    return PatchResult(ok=False, error=f"Empty SEARCH but {b.path} already has content.")
+                    return {}, {}, f"Empty SEARCH but {b.path} already has content."
                 pending[b.path] = b.replace
                 continue
             count = current.count(b.search)
             if count == 0:
-                return PatchResult(ok=False, error=_diagnose(b.path, current, b.search))
+                return {}, {}, _diagnose(b.path, current, b.search)
             if count > 1:
-                return PatchResult(ok=False, error=f"SEARCH text occurs {count} times in {b.path}; add context lines.")
+                return {}, {}, f"SEARCH text occurs {count} times in {b.path}; add context lines."
             pending[b.path] = current.replace(b.search, b.replace, 1)
+        return pending, originals, ""
+
+    def apply(self, blocks: list[EditBlock]) -> PatchResult:
+        # Phase 1: compute every new file in memory. Nothing touches disk on error.
+        pending, originals, error = self.preview(blocks)
+        if error:
+            return PatchResult(ok=False, error=error)
 
         # Phase 2: write; on any failure restore what was already written.
         written: list[str] = []

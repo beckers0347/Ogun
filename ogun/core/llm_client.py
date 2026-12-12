@@ -6,7 +6,7 @@ import json
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
-from typing import Any
+from typing import Any, Protocol
 
 from .config import OgunConfig
 from .types import HardwareProfile, Message
@@ -14,6 +14,12 @@ from .types import HardwareProfile, Message
 
 class LLMError(RuntimeError):
     pass
+
+
+class ChatModel(Protocol):
+    """What every layer needs from a model. LLMClient implements it; tests pass fakes."""
+
+    def chat(self, messages: Sequence[Message], temperature: float = 0.2) -> str: ...
 
 
 class LLMClient:

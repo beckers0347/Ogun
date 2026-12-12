@@ -1,6 +1,6 @@
 import pytest
 
-from ogun.coding.patcher import Patcher, parse_blocks
+from ogun.core.edits import Patcher, parse_blocks
 from ogun.core.workspace import Workspace, WorkspaceError
 
 

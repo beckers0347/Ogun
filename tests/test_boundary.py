@@ -46,7 +46,7 @@ def test_core_imports_nothing_internal(tmp_path):
     ("coding", "from ogun.ui.controller import Controller", False),
     ("coding", "from ogun import cli", False),
     ("coding", "import ogun.chat.bot", False),
-    ("chat", "from ogun.coding.patcher import Patcher", False),
+    ("chat", "from ogun.coding.loop import CodingLoop", False),
     ("chat", "from ogun.reasoning import planner", True),
     ("ui", "from ogun.coding.loop import CodingLoop", True),
     ("ui", "from ogun.reasoning import planner", True),

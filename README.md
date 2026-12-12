@@ -28,6 +28,19 @@ core  ->  reasoning  ->  coding  ->  ui / cli
 `reasoning`; `ui` and `cli` may use all three. A future `chat` sits beside `coding` and may not
 import it. Any new layer must be registered in `ogun/core/boundary_check.py`.
 
+## Reasoning layer (`ogun/reasoning/`)
+
+Planning and review logic, importing only `ogun.core`. Not yet wired into the coding loop or the app.
+
+| Module | Does |
+|---|---|
+| `interpreter.py` | `GoalInterpreter`: request -> `ProjectSpecification` (complexity, subsystems in dependency order, small milestones sized to the context window, integration checks). Placeholder deliverables are removed; a deterministic decomposition is used when the model's JSON is unusable. |
+| `researcher.py` | `TechnicalResearcher`: probes Python, installed packages, tools and the repo; picks an installed library, stdlib module or zero-dependency fallback for every subsystem. Lists MCP servers, plugins and skills without starting them. |
+| `planner.py` | `ExecutionPlanner`: task or milestone -> `ExecutionPlan` (target files, caller impacts, edge cases, extensions, verification steps). |
+| `evaluator.py` | `CandidateEvaluator`: deterministic Best-of-N scoring (syntax, lint, tests, plan); N is 1 on tier 1/2 and 2 on tier 3. |
+| `critic.py` | `DiffCritic`: read-only review that blocks TODO stubs, empty or `NotImplementedError` functions and unrequested deletions. |
+| `self_evolve.py` | `SelfEvolutionEngine`: proposes one SEARCH/REPLACE improvement to `ogun/reasoning/`, `skills/` or `plugins/` from failure logs. Applying it requires `user_approved=True`; it then runs pytest, ruff and the boundary check and rolls back on any failure. Attempts are logged to `.ogun/evolution_log.jsonl`. |
+
 ## Extensions: MCP servers, plugins, skills
 
 All three load lazily, and none of them adds text to the static system prompt.
