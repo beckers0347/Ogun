@@ -14,10 +14,11 @@ import time
 import tkinter as tk
 import traceback
 from pathlib import Path
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from ogun.coding.events import LoopEvent, Step
 from ogun.core.types import CodingOutcome
+from ogun.reasoning.toolsmith import ToolNeed
 
 from .controller import (
     ROADMAP_STEPS,
@@ -221,6 +222,7 @@ class OgunApp:
                   style="Head.TLabel").pack(side="left")
         ttk.Button(bar, text="Reload", command=self.reload_extensions).pack(side="right")
         ttk.Button(bar, text="Use skill", command=self.use_skill).pack(side="right", padx=6)
+        ttk.Button(bar, text="Build tool…", command=self.build_tool).pack(side="right")
         frame = ttk.Frame(tab, style="Panel.TFrame")
         frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
         tree = ttk.Treeview(frame, columns=("kind", "status", "detail"), show="tree headings", selectmode="browse")
@@ -368,6 +370,24 @@ class OgunApp:
         self.prompt.insert("1.0", f"/skill {item['text']} {current}")
         self.prompt.focus_set()
 
+    def build_tool(self) -> None:
+        """Ask Ogun to write a tool: the one the model last asked for, or one you describe."""
+        need = None
+        if self.ctl.tool_requests:
+            latest = self.ctl.tool_requests[-1]
+            if messagebox.askyesno("Build tool", f"The model asked for this tool:\n\n{latest.describe()}\n\n"
+                                                 "Write it now? You review the code before anything is installed."):
+                need = latest
+        if need is None:
+            text = simpledialog.askstring("Build tool", "Describe the tool Ogun should build for itself:",
+                                          parent=self.root)
+            if not text or not text.strip():
+                return
+            need = ToolNeed.from_description(text)
+        if self.ctl.propose_tool(need, self.model.get().strip() or None):
+            self.upgrade_btn.configure(state="disabled")
+            self.status.set(f"Writing tool '{need.name}' (nothing is installed or run until you approve)…")
+
     def review_upgrade(self) -> None:
         if self.ctl.propose_upgrade(self.model.get().strip() or None):
             self.upgrade_btn.configure(state="disabled")
@@ -413,24 +433,31 @@ class OgunApp:
             self.status.set(f"{len(self.ctl.extensions)} extension(s) found" + (f", {errors} with errors" if errors else ""))
         elif msg.kind == "proposal":
             pending: PendingUpgrade = msg.payload
+            self._review_kind = pending.kind
+            noun = "Tool" if pending.kind == "tool" else "Upgrade"
             if self.ctl.upgrade_state is UpgradeState.AWAITING:
-                self.status.set("Upgrade proposed: review it and approve or reject")
+                self.status.set(f"{noun} proposed: review it and approve or reject")
                 self._open_upgrade_dialog(pending)
             else:
                 self.upgrade_btn.configure(state="normal")
                 reason = "; ".join(pending.proposal.problems) or "no applicable change"
-                self.status.set(f"No upgrade proposed: {reason}")
-                self._info("Reasoning upgrade", f"Nothing to apply.\n\n{reason}\n\n{pending.note}".strip())
+                self.status.set(f"No {noun.lower()} proposed: {reason}")
+                self._info("New tool" if pending.kind == "tool" else "Reasoning upgrade",
+                           f"Nothing to apply.\n\n{reason}\n\n{pending.note}".strip())
         elif msg.kind == "upgrade_result":
             result = msg.payload
+            tool = getattr(self, "_review_kind", "upgrade") == "tool"
             self.upgrade_btn.configure(state="normal")
-            self.status.set(("Upgrade applied and verified: " if result.applied else "Upgrade not applied: ")
+            done = "Tool installed and tested: " if tool else "Upgrade applied and verified: "
+            self.status.set((done if result.applied else ("Tool not installed: " if tool else "Upgrade not applied: "))
                             + result.message)
             if self.upgrade_dialog is not None:
                 self.upgrade_dialog.show_result(result)
+            if tool and result.applied:
+                self.ctl.load_extensions()
         elif msg.kind == "upgrade_rejected":
             self.upgrade_btn.configure(state="normal")
-            self.status.set("Upgrade rejected; nothing was changed")
+            self.status.set("Rejected; nothing was changed")
         elif msg.kind == "upgrade_error":
             self.upgrade_btn.configure(state="normal")
             self.status.set(str(msg.payload))
@@ -467,7 +494,10 @@ class OgunApp:
     def _on_done(self, out: CodingOutcome) -> None:
         self._set_running(False)
         secs = time.monotonic() - self._started
-        if out.cancelled:
+        if out.attempts == 0 and not out.cancelled and out.final_response:  # answered without a coding run
+            self._append(self.transcript, out.final_response.rstrip() + "\n\n", "model")
+            self.status.set(out.final_response.splitlines()[-1][:160])
+        elif out.cancelled:
             kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
             self.status.set(f"Stopped after {secs:.0f}s; unfinished changes rolled back{kept}")
         elif out.success:
@@ -476,6 +506,9 @@ class OgunApp:
         else:
             kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
             self.status.set(f"Failed after {out.attempts} attempt(s), {secs:.0f}s; unfinished changes rolled back{kept}")
+        if self.ctl.tool_requests:
+            names = ", ".join(n.name for n in self.ctl.tool_requests)
+            self.status.set(self.status.get() + f" • model asked for tool(s): {names} (Extensions → Build tool…)")
 
 
 class UpgradeDialog:
@@ -485,7 +518,8 @@ class UpgradeDialog:
         self.app = app
         p = pending.proposal
         top = tk.Toplevel(app.root)
-        top.title("Review reasoning upgrade")
+        tool = pending.kind == "tool"
+        top.title("Review new tool" if tool else "Review reasoning upgrade")
         top.geometry("860x620")
         top.configure(bg=C["bg"])
         top.transient(app.root)
@@ -495,6 +529,8 @@ class UpgradeDialog:
         body.pack(fill="both", expand=True)
         rows = [("Target", p.target), ("Files", ", ".join(p.files)), ("Why", p.rationale),
                 ("Expected benefit", p.expected_benefit)]
+        if tool:
+            rows.append(("Risks", "\n".join(p.risks) or "none found (no network, process or delete calls)"))
         if pending.note:
             rows.append(("Note", pending.note))
         for r, (label, value) in enumerate(rows):
@@ -511,15 +547,18 @@ class UpgradeDialog:
         bar.pack(side="right", fill="y")
         self.diff.pack(side="left", fill="both", expand=True)
         app._append_diff(pending.diff or p.edit, self.diff)
-        self.message = tk.StringVar(value="Nothing has been changed. Approving applies the diff, then runs "
-                                          "pytest, ruff and the boundary check, and rolls back if any fails.")
+        self.checks_text = ("ruff, a load check and the tool's own tests" if tool
+                            else "pytest, ruff and the boundary check")
+        self.message = tk.StringVar(value=f"Nothing has been written or run. Approving {'installs' if tool else 'applies'}"
+                                          f" it, then runs {self.checks_text}, and removes it again if any fails.")
         ttk.Label(body, textvariable=self.message, style="Muted.TLabel", wraplength=820).grid(
             row=len(rows) + 1, column=0, columnspan=2, sticky="w")
         buttons = ttk.Frame(body)
         buttons.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
         self.reject_btn = ttk.Button(buttons, text="Reject", command=self.reject)
         self.reject_btn.pack(side="right")
-        self.approve_btn = ttk.Button(buttons, text="Approve & Apply", style="Accent.TButton", command=self.approve)
+        self.approve_btn = ttk.Button(buttons, text="Approve & Install" if tool else "Approve & Apply",
+                                      style="Accent.TButton", command=self.approve)
         self.approve_btn.pack(side="right", padx=8)
         top.grab_set()
 
@@ -527,8 +566,7 @@ class UpgradeDialog:
         if self.app.ctl.approve_upgrade():
             self.approve_btn.configure(state="disabled")
             self.reject_btn.configure(state="disabled")
-            self.message.set("Applying, then running pytest, ruff and the boundary check… "
-                             "(any failure rolls every change back)")
+            self.message.set(f"Writing, then running {self.checks_text}… (any failure rolls every change back)")
 
     def reject(self) -> None:
         if self.app.ctl.upgrade_state is UpgradeState.APPLYING:

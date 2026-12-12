@@ -36,6 +36,27 @@ def parse_blocks(text: str) -> list[EditBlock]:
     return blocks
 
 
+_FENCE = re.compile(r"^\s*```[\w+-]*\s*$")
+_NUMBERED = re.compile(r"^\s*\d+\s*\|(?: |$)")
+_PROSE_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
+EXAMPLE_PATH = "path/to/"
+
+
+def clean_section(text: str) -> str:
+    """Undo the two ways models decorate SEARCH/REPLACE text: a surrounding ``` fence and
+    the ``NN | `` line-number prefixes copied from a numbered prompt. Used only as a
+    fallback when the exact text does not match, so real fences in Markdown stay intact."""
+    lines = text.splitlines(keepends=True)
+    if lines and _FENCE.match(lines[0]):
+        lines = lines[1:]
+    if lines and _FENCE.match(lines[-1]):
+        lines = lines[:-1]
+    body = [ln for ln in lines if ln.strip()]
+    if body and all(_NUMBERED.match(ln) for ln in body):
+        lines = [_NUMBERED.sub("", ln, count=1) if _NUMBERED.match(ln) else ln for ln in lines]
+    return "".join(lines)
+
+
 def _diagnose(path: str, content: str, search: str) -> str:
     """Point at the closest region of the file so the model can copy it exactly."""
     file_lines = content.splitlines()
@@ -96,6 +117,9 @@ class Patcher:
         pending: dict[str, str] = {}
         originals: dict[str, str | None] = {}
         for b in blocks:
+            if b.path.replace("\\", "/").startswith(EXAMPLE_PATH):
+                return {}, {}, (f"'{b.path}' is the example path from the instructions. "
+                                "Use the real path of the file, exactly as shown in the context.")
             try:
                 exists = self.ws.exists(b.path)
             except WorkspaceError as exc:
@@ -104,17 +128,29 @@ class Patcher:
                 originals[b.path] = self.ws.read(b.path) if exists else None
                 pending[b.path] = originals[b.path] or ""
             current = pending[b.path]
-            if not b.search.strip():
+            search, replace = b.search, b.replace
+            if not clean_section(search).strip():  # create a file (a fenced empty SEARCH counts)
                 if originals[b.path] is not None and current.strip():
-                    return {}, {}, f"Empty SEARCH but {b.path} already has content."
-                pending[b.path] = b.replace
+                    return {}, {}, (f"Empty SEARCH but {b.path} already exists and has content. "
+                                    "To change it, SEARCH for the exact lines to replace.")
+                if not b.path.lower().endswith(_PROSE_SUFFIXES):  # a fence is never part of a code file
+                    replace = clean_section(replace)
+                pending[b.path] = replace
                 continue
-            count = current.count(b.search)
+            if originals[b.path] is None and not current:  # missing, and no earlier block created it
+                return {}, {}, (f"{b.path} does not exist. To create it use an empty SEARCH section; "
+                                "to edit a file, use a path shown in the context.")
+            count = current.count(search)
             if count == 0:
-                return {}, {}, _diagnose(b.path, current, b.search)
+                cleaned = clean_section(search)
+                if cleaned != search and cleaned.strip() and current.count(cleaned) >= 1:
+                    search, replace = cleaned, clean_section(replace)
+                    count = current.count(search)
+            if count == 0:
+                return {}, {}, _diagnose(b.path, current, clean_section(search))
             if count > 1:
                 return {}, {}, f"SEARCH text occurs {count} times in {b.path}; add context lines."
-            pending[b.path] = current.replace(b.search, b.replace, 1)
+            pending[b.path] = current.replace(search, replace, 1)
         return pending, originals, ""
 
     def apply(self, blocks: list[EditBlock]) -> PatchResult:

@@ -52,6 +52,12 @@ TOOLS_NOTE = (
     "{...}}</tool_call> lines; you will get the results in a new message."
 )
 
+TOOL_REQUEST_NOTE = (
+    "If the task needs a tool Ogun does not have, add <tool_request>{\"name\": \"snake_case\", \"purpose\": "
+    "\"...\", \"inputs\": {\"arg\": \"meaning\"}, \"output\": \"...\"}</tool_request> to your reply. "
+    "The user decides whether Ogun builds it; still complete as much of the task as you can now."
+)
+
 DUPLICATE_NOTE = (
     "Your last answer repeated a previous attempt exactly. That approach does not work: take a different one."
 )

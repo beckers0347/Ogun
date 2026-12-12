@@ -9,6 +9,7 @@
     python -m ogun.cli --fetch-grammars                        download tree-sitter grammars (optional)
     python -m ogun.cli --list-mcp --list-plugins --list-skills inspect extensions (starts nothing)
     python -m ogun.cli --propose-upgrade                       review one reasoning upgrade, apply on y
+    python -m ogun.cli --build-tool "describe the tool"        Ogun writes a tool for itself, installs on y
 """
 
 from __future__ import annotations
@@ -50,6 +51,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--list-skills", action="store_true", help="list indexed skills and exit")
     ap.add_argument("--propose-upgrade", action="store_true",
                     help="propose one reasoning upgrade, show it, and apply it only if you answer y")
+    ap.add_argument("--build-tool", metavar="DESCRIPTION",
+                    help="have Ogun write a new tool for itself; installed only if you answer y")
     ap.add_argument("--ogun-root", help="Ogun install folder with skills/, plugins/, ogun.mcp.json and "
                                         "ogun/reasoning (default: this checkout)")
     ap.add_argument("--fetch-grammars", action="store_true",
@@ -177,6 +180,46 @@ def _propose_upgrade(args: argparse.Namespace, cfg: OgunConfig) -> int:
     return 0 if result.applied else 1
 
 
+def _build_tool(args: argparse.Namespace, cfg: OgunConfig) -> int:
+    from ogun.reasoning.self_evolve import UpgradeRejected, UpgradeStale
+    from ogun.reasoning.toolsmith import ToolNeed, ToolSmith
+
+    root = _ogun_root(args)
+    need = ToolNeed.from_description(args.build_tool)
+    smith = ToolSmith(root, llm=_evolution_llm(cfg, args))
+    print(f"[ogun] writing tool '{need.name}' (nothing is installed or run without your yes)", file=sys.stderr)
+    try:
+        proposal = smith.propose_tool(need)
+    except LLMError as exc:
+        print(f"[ogun] writing a tool needs the model: {exc}", file=sys.stderr)
+        return 2
+    print(proposal.describe() + "\n")
+    if not proposal.valid:
+        print("Nothing to install.")
+        return 1
+    print(smith.preview_diff(proposal))
+    if not _ask_yes("Install this tool? Ogun will run ruff, a load check and its tests, and remove it if any "
+                    "fails. [y/N] "):
+        try:
+            smith.install_tool(proposal, user_approved=False)
+        except UpgradeRejected:
+            pass  # records the refusal in the toolsmith log
+        print("Rejected. Nothing was installed.")
+        return 0
+    try:
+        result = smith.install_tool(proposal, user_approved=True)
+    except UpgradeStale as exc:
+        print(str(exc))
+        return 1
+    for check in result.checks:
+        print(f"  {'ok  ' if check.ok else 'FAIL'}  {check.name}")
+        if not check.ok and check.output:
+            print("\n".join("        " + line for line in check.output.strip().splitlines()[-15:]))
+    print(("Installed: " if result.applied else "Removed again, nothing kept: " if result.rolled_back
+           else "Not installed: ") + result.message)
+    return 0 if result.applied else 1
+
+
 def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     from ogun.coding.extensions_bridge import OGUN_ROOT, ExtensionBridge
     from ogun.coding.loop import CodingLoop, LoopConfig
@@ -202,6 +245,12 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         except LLMError as exc:
             print(f"[ogun] {exc}\nStart Ollama with:  ollama serve", file=sys.stderr)
             return 2
+        if out.attempts == 0 and not out.cancelled and out.final_response:  # answered without a coding run
+            print(out.final_response)
+            return 0 if out.success else 1
+        for need in loop.report.tool_requests:
+            print(f"[ogun] the model asked for a tool Ogun lacks: {need.name} ({need.purpose})\n"
+                  f"       build it with:  python -m ogun.cli --build-tool \"{need.purpose}\"", file=sys.stderr)
         status = "verified" if out.success else "FAILED"
         print(f"\n[ogun] {status} after {out.attempts} attempt(s); files: {', '.join(out.files_changed) or 'none'}",
               file=sys.stderr)
@@ -245,6 +294,8 @@ def main(argv: list[str] | None = None) -> int:
         return _list_extensions(args, kinds)
     if args.propose_upgrade:
         return _propose_upgrade(args, cfg)
+    if args.build_tool:
+        return _build_tool(args, cfg)
     if args.fetch_grammars:
         from ogun.coding.repo_map import fetch_grammars
 

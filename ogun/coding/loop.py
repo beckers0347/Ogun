@@ -39,11 +39,12 @@ from ogun.reasoning.interpreter import GoalInterpreter, classify
 from ogun.reasoning.planner import ExecutionPlanner
 from ogun.reasoning.researcher import TechnicalResearcher
 from ogun.reasoning.schema import Critique, ExecutionPlan, Milestone, ProjectSpecification, ResearchBrief
+from ogun.reasoning.toolsmith import ToolNeed
 
 from . import prompts
 from .context import ContextBudget, Section, fit_files, fit_sections
 from .events import Cancelled, EventSink, LoopEvent, Step
-from .extensions_bridge import ExtensionBridge, parse_tool_calls, truncate
+from .extensions_bridge import ExtensionBridge, mcp_request, parse_tool_calls, truncate
 from .repo_map import RepoMap
 
 TEMPERATURES: tuple[float, ...] = (0.2, 0.3, 0.45)
@@ -165,6 +166,7 @@ class RunReport:
     milestones: list[MilestoneResult] = field(default_factory=list)
     skills: list[str] = field(default_factory=list)
     tools_called: list[str] = field(default_factory=list)
+    tool_requests: list[ToolNeed] = field(default_factory=list)
 
 
 @dataclass
@@ -338,6 +340,7 @@ class CodingLoop:
         """Ask for edits; if the model asks for tools instead, run them and ask again in a
         fresh 2-message turn with the (truncated) results at the tail."""
         reply = self._ask(messages, temperature, attempt)
+        self._note_tool_requests(reply, attempt)
         rounds = 0
         while (self.ext is not None and tools and rounds < self.cfg.max_tool_rounds
                and parse_tool_calls(reply) and not parse_blocks(reply)):
@@ -354,7 +357,21 @@ class CodingLoop:
             messages = [messages[0], Message("user", f"{messages[1].content}\n\n## Tool results\n{results}"
                                                      f"\n\n{prompts.TOOL_FOLLOWUP}")]
             reply = self._ask(messages, temperature, attempt)
+            self._note_tool_requests(reply, attempt)
         return reply
+
+    def _note_tool_requests(self, reply: str, attempt: int) -> None:
+        """Record tools the model says it is missing. Building one is the user's decision."""
+        if self.ext is None:
+            return
+        known = {n.name for n in self.report.tool_requests}
+        for need in ToolNeed.parse_all(reply):
+            if need.name in known:
+                continue
+            known.add(need.name)
+            self.report.tool_requests.append(need)
+            self._emit(Step.TOOL_REQUEST, f"model asked for a new tool '{need.name}': {need.purpose}", attempt,
+                       None, need=need.to_dict())
 
     # ---------------------------------------------------------------- prompts
     def _messages(self, stage: _Stage, files: dict[str, str], failure: str = "", duplicate: bool = False,
@@ -541,13 +558,14 @@ class CodingLoop:
         selected = [e for e in (plan.required_extensions if plan else []) if e.startswith(("plugin:", "mcp:"))]
         selected += [f"{k}:{n}" for k, n in _EXT_REF.findall(task)]
         if not selected:
-            return set(), ""
+            return set(), prompts.TOOL_REQUEST_NOTE
         tools, problems = self.ext.tools_for(selected)
         for p in problems:
             self._emit(Step.TOOL, f"extension unavailable: {p}", 0, False)
         if not tools:
-            return set(), ""
-        return {t.name for t in tools}, prompts.TOOLS_NOTE + "\n" + self.ext.tools_block(tools)
+            return set(), prompts.TOOL_REQUEST_NOTE
+        return ({t.name for t in tools},
+                prompts.TOOLS_NOTE + "\n" + prompts.TOOL_REQUEST_NOTE + "\n" + self.ext.tools_block(tools))
 
     def _guidance(self, plan: ExecutionPlan | None, skills: list, tools_text: str, repo_query: str) -> list[Section]:
         out: list[Section] = []
@@ -577,6 +595,9 @@ class CodingLoop:
         try:
             self._check_cancel()
             task, skills = self._skills(task)
+            server = mcp_request(task)
+            if server is not None:
+                return self._connect_mcp(server, history)
             spec = self._interpret(task)
             if spec is not None and (spec.complexity == "multi_milestone" or self.cfg.mode == "milestones"):
                 return self._run_milestones(task, spec, skills, history)
@@ -588,6 +609,19 @@ class CodingLoop:
             note = " (verified milestones kept)" if kept else ""
             self._emit(Step.COMPLETED, f"stopped{note}", 0, False)
             return CodingOutcome(False, 0, kept, "stopped by user", "", history, cancelled=True)
+
+    def _connect_mcp(self, query: str, history: list[str]) -> CodingOutcome:
+        """A request to use an MCP server is answered by connecting to it, never by writing code."""
+        self._emit(Step.INTERPRETING, "MCP connection request (no code changes)", 0, None, complexity="mcp_connect")
+        if self.ext is None:
+            ok, report = False, "Extensions are turned off for this run (--no-extensions), so no MCP server can be used."
+        else:
+            ok, report = self.ext.connect(query)
+        self._emit(Step.TOOL, f"MCP {query or 'servers'}: {'connected' if ok else 'not connected'}", 0, ok,
+                   server=query, output=report)
+        history.append(f"mcp connect '{query}': {'ok' if ok else 'failed'}")
+        self._emit(Step.COMPLETED, "connected" if ok else "not connected", 0, ok)
+        return CodingOutcome(ok, 0, [], report, report, history)
 
     def _interpret(self, task: str) -> ProjectSpecification | None:
         if self.cfg.mode == "single":

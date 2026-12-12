@@ -33,11 +33,11 @@ from ogun.core.workspace import Workspace
 from ogun.reasoning.evaluator import default_n
 from ogun.reasoning.self_evolve import (
     SelfEvolutionEngine,
-    UpgradeProposal,
     UpgradeRejected,
     UpgradeResult,
     UpgradeStale,
 )
+from ogun.reasoning.toolsmith import ToolNeed, ToolSmith
 
 
 class State(str, Enum):
@@ -73,6 +73,7 @@ class RunRequest:
 
 LoopFactory = Callable[[RunRequest, Callable[[LoopEvent], None], threading.Event], CodingLoop]
 EngineFactory = Callable[[str | None], SelfEvolutionEngine]
+ToolSmithFactory = Callable[[str | None], ToolSmith]
 
 
 def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], cancel: threading.Event) -> CodingLoop:
@@ -90,6 +91,11 @@ def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], can
 def default_engine_factory(model: str | None) -> SelfEvolutionEngine:
     client = LLMClient(OgunConfig.from_env(), hardware.probe(), model=model or None)
     return SelfEvolutionEngine(OGUN_ROOT, llm=client)
+
+
+def default_toolsmith_factory(model: str | None) -> ToolSmith:
+    client = LLMClient(OgunConfig.from_env(), hardware.probe(), model=model or None)
+    return ToolSmith(OGUN_ROOT, llm=client)
 
 
 def tier_badge(profile: HardwareProfile) -> str:
@@ -250,17 +256,28 @@ class Roadmap:
 # ================================================================== controller
 @dataclass
 class PendingUpgrade:
-    engine: SelfEvolutionEngine
-    proposal: UpgradeProposal
+    """A proposal waiting for the user: a reasoning upgrade, or a new tool (kind="tool")."""
+
+    engine: Any  # SelfEvolutionEngine, or ToolSmith for kind="tool"
+    proposal: Any  # UpgradeProposal or ToolProposal
     diff: str
     note: str = ""
+    kind: str = "upgrade"
+
+    def decide(self, user_approved: bool) -> UpgradeResult:
+        if self.kind == "tool":
+            return self.engine.install_tool(self.proposal, user_approved=user_approved)
+        return self.engine.apply_upgrade(self.proposal, user_approved=user_approved)
 
 
 class Controller:
     def __init__(self, loop_factory: LoopFactory = default_loop_factory,
-                 engine_factory: EngineFactory = default_engine_factory, ext_root: str | Path = OGUN_ROOT):
+                 engine_factory: EngineFactory = default_engine_factory, ext_root: str | Path = OGUN_ROOT,
+                 toolsmith_factory: ToolSmithFactory = default_toolsmith_factory):
         self.loop_factory = loop_factory
         self.engine_factory = engine_factory
+        self.toolsmith_factory = toolsmith_factory
+        self.tool_requests: list[ToolNeed] = []
         self.ext_root = Path(ext_root)
         self.queue: queue.Queue[UiMessage] = queue.Queue()
         self.state = State.IDLE
@@ -279,6 +296,7 @@ class Controller:
         self._cancel = threading.Event()
         self.state = State.RUNNING
         self.roadmap = Roadmap()
+        self.tool_requests = []
         self._worker = threading.Thread(target=self._run, args=(req, self._cancel), daemon=True, name="ogun-loop")
         self._worker.start()
         return True
@@ -347,6 +365,25 @@ class Controller:
         threading.Thread(target=work, daemon=True, name="ogun-propose").start()
         return True
 
+    def propose_tool(self, need: ToolNeed, model: str | None = None) -> bool:
+        """Ask the model to write a tool on a worker thread. Never writes or runs it."""
+        if self.upgrade_state is not UpgradeState.IDLE:
+            return False
+        self.upgrade_state = UpgradeState.PROPOSING
+
+        def work() -> None:
+            try:
+                smith = self.toolsmith_factory(model)
+                proposal = smith.propose_tool(need)
+                self.queue.put(UiMessage("proposal", PendingUpgrade(smith, proposal, smith.preview_diff(proposal),
+                                                                    kind="tool")))
+            except LLMError as exc:
+                self.queue.put(UiMessage("upgrade_error", f"Writing a tool needs the model: {exc}"))
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put(UiMessage("upgrade_error", f"Could not write the tool: {type(exc).__name__}: {exc}"))
+        threading.Thread(target=work, daemon=True, name="ogun-toolsmith").start()
+        return True
+
     def approve_upgrade(self) -> bool:
         """The user clicked Approve: apply with user_approved=True and verify, on a worker thread."""
         pending = self.pending
@@ -356,7 +393,7 @@ class Controller:
 
         def work() -> None:
             try:
-                result = pending.engine.apply_upgrade(pending.proposal, user_approved=True)
+                result = pending.decide(user_approved=True)
             except UpgradeStale as exc:
                 result = UpgradeResult(False, False, message=str(exc))
             except Exception as exc:  # noqa: BLE001
@@ -370,7 +407,7 @@ class Controller:
         pending = self.pending
         if pending is not None and self.upgrade_state is UpgradeState.AWAITING:
             try:
-                pending.engine.apply_upgrade(pending.proposal, user_approved=False)
+                pending.decide(user_approved=False)
             except UpgradeRejected:
                 pass  # expected: this records the refusal in the evolution log
         if self.upgrade_state is UpgradeState.AWAITING:
@@ -417,6 +454,11 @@ class Controller:
                     self.last_outcome = msg.payload
             elif msg.kind == "event":
                 self.roadmap.apply(msg.payload)
+                ev: LoopEvent = msg.payload
+                if ev.step is Step.TOOL_REQUEST and isinstance(ev.data.get("need"), dict):
+                    need = ToolNeed(**ev.data["need"])
+                    if all(n.name != need.name for n in self.tool_requests):
+                        self.tool_requests.append(need)
             elif msg.kind == "extensions":
                 self.extensions = list(msg.payload)
             elif msg.kind == "proposal":

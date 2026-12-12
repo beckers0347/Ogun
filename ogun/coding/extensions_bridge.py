@@ -83,6 +83,36 @@ def parse_tool_calls(reply: str) -> list[tuple[str, dict[str, Any]]]:
     return calls
 
 
+_CONNECT = re.compile(r"\b(?:connect(?:ed)?|attach|hook\s+up|link|talk\s+to|reach|ping|start)\b"
+                      r"(?P<what>[^?.!\n]{0,60}?)\bmcp\b", re.IGNORECASE)
+_STATUS = re.compile(r"\bmcp\b.*\b(?:connected|status|tools|available|running|servers?)\b", re.IGNORECASE)
+_CODE_REQUEST = re.compile(r"\.(?:py|ts|tsx|js|cpp|h|rs|cs|lua)\b|\b(?:function|class|method|implement|write|"
+                           r"refactor|bug|fix|tests?|module|endpoint|code|add|create|build)\b", re.IGNORECASE)
+_FILLER = re.compile(r"\b(?:to|the|my|with|an?|server|servers|your|our|it|please|now)\b", re.IGNORECASE)
+CONFIG_EXAMPLE = (
+    '{\n  "mcpServers": {\n    "my-server": {"url": "http://127.0.0.1:PORT/mcp"},\n'
+    '    "my-local-tool": {"command": "my-mcp-server", "args": []}\n  }\n}'
+)
+
+
+def mcp_request(task: str) -> str | None:
+    """Recognise a request to connect to (or check) an MCP server rather than to change code.
+
+    "Can you connect to Unreal MCP?" -> "unreal"; "which MCP tools are available" -> "" (all
+    servers); "add a function that connects to the MCP server" -> None (a coding task)."""
+    text = task.strip()
+    if not text or len(text.split()) > 14 or _CODE_REQUEST.search(text):
+        return None
+    m = _CONNECT.search(text)
+    if m:
+        return " ".join(_FILLER.sub(" ", m.group("what")).split()).lower()
+    return "" if _STATUS.search(text) else None
+
+
+def _name_tokens(name: str) -> set[str]:
+    return set(re.findall(r"[a-z]+|\d+", name.lower())) | {re.sub(r"[^a-z0-9]", "", name.lower())}
+
+
 class ExtensionBridge:
     def __init__(self, mcp: MCPRegistry | None = None, plugins: PluginRegistry | None = None,
                  skills: SkillRegistry | None = None, max_output_chars: int = DEFAULT_MAX_OUTPUT,
@@ -91,6 +121,7 @@ class ExtensionBridge:
         self.max_output_chars = max_output_chars
         self.max_calls_per_turn = max_calls_per_turn
         self.load_errors: dict[str, str] = {}
+        self.config_path: Path | None = None
 
     @classmethod
     def from_root(cls, root: str | Path, workspace: Workspace, **kw: Any) -> ExtensionBridge:
@@ -104,7 +135,52 @@ class ExtensionBridge:
             mcp, errors["ogun.mcp.json"] = MCPRegistry(), str(exc)
         bridge = cls(mcp, PluginRegistry([root / "plugins"], workspace), SkillRegistry([root / "skills"]), **kw)
         bridge.load_errors = errors
+        bridge.config_path = root / "ogun.mcp.json"
         return bridge
+
+    def match_servers(self, query: str) -> list[str]:
+        names = self.mcp.names if self.mcp is not None else []
+        if not query:
+            return names
+        keys = [w for w in re.findall(r"[a-z0-9]+", query.lower()) if len(w) >= 2]
+        return [n for n in names if any(k in _name_tokens(n) or (len(k) >= 3 and k in n.lower()) for k in keys)]
+
+    def connect(self, query: str) -> tuple[bool, str]:
+        """Start the matching MCP server(s) and list their tools. Returns (any connected, report)."""
+        where = str(self.config_path or "ogun.mcp.json")
+        setup = (f"Add the server to {where}, for example:\n{CONFIG_EXAMPLE}\n"
+                 "Use \"url\" for a server that is already running (such as an editor plugin) and "
+                 "\"command\" for one Ogun should start. Then ask again.")
+        lines = [f"ogun.mcp.json could not be read: {err}" for err in self.load_errors.values()]
+        names = self.mcp.names if self.mcp is not None else []
+        label = f"'{query}' " if query else ""
+        if not names:
+            return False, "\n".join([*lines, f"No MCP servers are configured, so there is no {label}MCP server "
+                                              f"to connect to.", setup])
+        matches = self.match_servers(query)
+        if not matches:
+            return False, "\n".join([*lines, f"No configured MCP server matches '{query}'. "
+                                              f"Configured: {', '.join(names)}.", setup])
+        connected = False
+        for name in matches:
+            spec = self.mcp.clients[name].spec
+            target = spec.url if spec.transport != "stdio" else " ".join([spec.command or "", *spec.args])
+            if spec.disabled:
+                lines.append(f"{name}: disabled in {where}.")
+                continue
+            try:
+                tools = self.mcp.list_tools(name)
+            except MCPError as exc:
+                hint = (" Is the application that hosts it running?" if spec.transport != "stdio"
+                        else " Check that the command is installed and on PATH.")
+                lines.append(f"{name}: could not connect ({spec.transport} {target}): {exc}.{hint}")
+                continue
+            connected = True
+            shown = ", ".join(t.name for t in tools[:25]) + (f", … (+{len(tools) - 25} more)" if len(tools) > 25 else "")
+            lines.append(f"{name}: connected ({spec.transport} {target}); {len(tools)} tool(s): {shown or 'none'}")
+        if connected:
+            lines.append("Its tools are offered to the model when a task needs them.")
+        return connected, "\n".join(lines)
 
     def inventory(self, kinds: tuple[str, ...] = ("mcp", "plugin", "skill")) -> list[ExtensionRow]:
         """Status of every configured extension. Reads only: starts and imports nothing."""

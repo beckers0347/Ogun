@@ -199,6 +199,7 @@ def test_app_renders_messages_with_fake_widgets():
     from ogun.ui.controller import UiMessage
 
     app = OgunApp.__new__(OgunApp)
+    app.ctl = Controller()
     app.transcript, app.inspector = FakeText(), FakeText()
     app.badge, app.status, app.model = FakeVar(), FakeVar(), FakeVar()
     app.model_box, app.run_btn, app.stop_btn = FakeWidget(), FakeWidget(), FakeWidget()

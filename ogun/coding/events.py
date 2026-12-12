@@ -34,6 +34,7 @@ class Step(str, Enum):
     SCAN = "scan"                        # repo_map picked context files
     SKILL = "skill"                      # a skill was applied
     TOOL = "tool"                        # an extension tool ran (data: name, truncated)
+    TOOL_REQUEST = "tool_request"        # the model asked for a tool Ogun lacks (data: need)
     TOKEN = "token"                      # streamed text chunk (data["text"])
     RESPONSE = "response"                # full model reply received
     PATCH = "patch"                      # blocks applied (data["diffs"], data["created"])
