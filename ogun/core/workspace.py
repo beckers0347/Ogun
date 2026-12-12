@@ -1,0 +1,91 @@
+"""Safe workspace primitives: path-confined file I/O, search, and subprocess execution."""
+
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import time
+from collections.abc import Iterator, Sequence
+from pathlib import Path
+
+from .types import CommandResult
+
+DEFAULT_EXCLUDES = frozenset(
+    {".git", ".hg", ".svn", "venv", ".venv", "env", "node_modules", "__pycache__",
+     "dist", "build", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".idea", ".vscode"}
+)
+
+
+class WorkspaceError(ValueError):
+    pass
+
+
+class Workspace:
+    def __init__(self, root: str | os.PathLike[str], excludes: frozenset[str] = DEFAULT_EXCLUDES):
+        self.root = Path(root).resolve()
+        self.excludes = excludes
+
+    def resolve(self, rel: str | os.PathLike[str]) -> Path:
+        path = (self.root / rel).resolve()
+        if path != self.root and self.root not in path.parents:
+            raise WorkspaceError(f"Path escapes workspace: {rel}")
+        return path
+
+    def rel(self, path: Path) -> str:
+        return path.resolve().relative_to(self.root).as_posix()
+
+    def read(self, rel: str) -> str:
+        return self.resolve(rel).read_text(encoding="utf-8", errors="replace")
+
+    def write(self, rel: str, text: str) -> None:
+        """Atomic write: temp file in the same directory, then replace."""
+        path = self.resolve(rel)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".ogun.tmp")
+        with open(tmp, "w", encoding="utf-8", newline="") as fh:
+            fh.write(text)
+        os.replace(tmp, path)
+
+    def exists(self, rel: str) -> bool:
+        return self.resolve(rel).exists()
+
+    def iter_files(self, suffixes: Sequence[str] | None = None) -> Iterator[Path]:
+        for dirpath, dirnames, filenames in os.walk(self.root):
+            dirnames[:] = [d for d in dirnames if d not in self.excludes and not d.endswith(".egg-info")]
+            for name in filenames:
+                if suffixes is None or name.endswith(tuple(suffixes)):
+                    yield Path(dirpath) / name
+
+    def search(self, pattern: str, suffixes: Sequence[str] | None = None, max_hits: int = 200) -> list[tuple[str, int, str]]:
+        rx = re.compile(pattern)
+        hits: list[tuple[str, int, str]] = []
+        for path in self.iter_files(suffixes):
+            try:
+                with open(path, encoding="utf-8", errors="ignore") as fh:
+                    for i, line in enumerate(fh, 1):
+                        if rx.search(line):
+                            hits.append((self.rel(path), i, line.rstrip()))
+                            if len(hits) >= max_hits:
+                                return hits
+            except OSError:
+                continue
+        return hits
+
+    def run(self, args: Sequence[str], timeout: float = 120.0, cwd: str | None = None,
+            max_output: int = 20_000) -> CommandResult:
+        """Run without a shell. Output is truncated from the front so the tail
+        (where tracebacks end) is kept."""
+        start = time.perf_counter()
+        workdir = self.resolve(cwd) if cwd else self.root
+        try:
+            proc = subprocess.run(list(args), cwd=workdir, capture_output=True, text=True,
+                                  timeout=timeout, encoding="utf-8", errors="replace")
+            return CommandResult(tuple(args), proc.returncode, proc.stdout[-max_output:],
+                                 proc.stderr[-max_output:], time.perf_counter() - start)
+        except subprocess.TimeoutExpired as exc:
+            out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", "replace")
+            return CommandResult(tuple(args), -1, out[-max_output:], f"Timed out after {timeout}s",
+                                 time.perf_counter() - start, timed_out=True)
+        except FileNotFoundError as exc:
+            return CommandResult(tuple(args), 127, "", str(exc), time.perf_counter() - start)

@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "ogun"
+version = "0.1.0"
+description = "Local coding-only assistant on the Qwen coder model family"
+requires-python = ">=3.10"
+dependencies = []
+
+[project.optional-dependencies]
+fast = ["psutil>=5.9"]
+dev = ["pytest>=8", "ruff>=0.5"]
+data = ["datasets>=2.19"]
+train = ["unsloth", "trl>=0.9", "datasets>=2.19", "torch"]
+
+[project.scripts]
+ogun = "ogun.cli:main"
+
+[tool.setuptools.packages.find]
+include = ["ogun*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py310"

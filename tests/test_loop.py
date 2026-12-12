@@ -1,0 +1,82 @@
+from ogun.coding import prompts
+from ogun.coding.loop import TEMPERATURES, CodingLoop, LoopConfig
+from ogun.core.workspace import Workspace
+
+
+class FakeLLM:
+    def __init__(self, replies):
+        self.replies = list(replies)
+        self.calls = []
+
+    def chat(self, messages, temperature=0.2):
+        self.calls.append((list(messages), temperature))
+        return self.replies.pop(0)
+
+
+def block(path, search, replace):
+    return f"Plan:\n- edit\n\n{path}\n<<<<<<< SEARCH\n{search}=======\n{replace}>>>>>>> REPLACE\n"
+
+
+def make_ws(tmp_path):
+    (tmp_path / "calc.py").write_text("def add(a, b):\n    return a - b\n", encoding="utf-8")
+    (tmp_path / "app.py").write_text("from calc import add\n\nprint(add(1, 2))\n", encoding="utf-8")
+    return Workspace(tmp_path)
+
+
+def test_success_first_try_reads_callers(tmp_path):
+    ws = make_ws(tmp_path)
+    llm = FakeLLM([block("calc.py", "    return a - b\n", "    return a + b\n")])
+    out = CodingLoop(llm, ws, LoopConfig(use_ruff=False)).run("fix add so it sums")
+    assert out.success and out.attempts == 1 and out.files_changed == ["calc.py"]
+    first_user = llm.calls[0][0][1].content
+    assert "### calc.py" in first_user and "app.py" in first_user  # caller pulled in
+    assert llm.calls[0][1] == TEMPERATURES[0]
+
+
+def test_syntax_error_triggers_fresh_repair_with_escalation(tmp_path):
+    ws = make_ws(tmp_path)
+    llm = FakeLLM([
+        block("calc.py", "    return a - b\n", "    return a +\n"),
+        block("calc.py", "    return a +\n", "    return a + b\n"),
+    ])
+    out = CodingLoop(llm, ws, LoopConfig(use_ruff=False)).run("fix add")
+    assert out.success and out.attempts == 2
+    repair_msgs, temp = llm.calls[1]
+    assert len(repair_msgs) == 2  # fresh system + user, no old history
+    assert repair_msgs[0].content == prompts.SYSTEM_PROMPT
+    assert "SyntaxError in calc.py:2" in repair_msgs[1].content
+    assert "2 |     return a +" in repair_msgs[1].content  # line-numbered failing code
+    assert temp == TEMPERATURES[1]
+
+
+def test_duplicate_detected_and_rolled_back(tmp_path):
+    ws = make_ws(tmp_path)
+    bad = block("calc.py", "    return a - b\n", "    return a +\n")
+    llm = FakeLLM([bad, block("calc.py", "    return a - b\n", "    return a +\n"), bad])
+    out = CodingLoop(llm, ws, LoopConfig(use_ruff=False)).run("fix add")
+    assert not out.success
+    assert [c[1] for c in llm.calls] == list(TEMPERATURES)
+    assert prompts.DUPLICATE_NOTE in llm.calls[2][0][1].content
+    assert ws.read("calc.py") == "def add(a, b):\n    return a - b\n"  # restored
+    assert "rolled back all changes" in out.history
+
+
+def test_failing_test_command_feeds_traceback(tmp_path):
+    ws = make_ws(tmp_path)
+    (tmp_path / "check.py").write_text("from calc import add\nassert add(2, 2) == 4, 'add is wrong'\n", encoding="utf-8")
+    llm = FakeLLM([
+        block("calc.py", "    return a - b\n", "    return a * b + 0 - a\n"),
+        block("calc.py", "    return a * b + 0 - a\n", "    return a + b\n"),
+    ])
+    import sys
+    cfg = LoopConfig(use_ruff=False, test_command=f'"{sys.executable}" check.py')
+    out = CodingLoop(llm, ws, cfg).run("fix add")
+    assert out.success and out.attempts == 2
+    assert "AssertionError: add is wrong" in llm.calls[1][0][1].content
+
+
+def test_static_prefix_is_byte_identical():
+    a = prompts.task_message("task one", {"x.py": "1"})
+    b = prompts.task_message("task two", {"y.py": "2"})
+    assert a.startswith(prompts.TASK_INSTRUCTIONS) and b.startswith(prompts.TASK_INSTRUCTIONS)
+    assert a.index("## Files") > a.index("## Task")  # file context at the tail

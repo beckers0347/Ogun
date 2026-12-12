@@ -1,0 +1,70 @@
+"""Shared dataclasses with no domain logic."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import Literal
+
+Role = Literal["system", "user", "assistant", "tool"]
+
+
+@dataclass(frozen=True)
+class Message:
+    role: Role
+    content: str
+
+    def to_dict(self) -> dict[str, str]:
+        return {"role": self.role, "content": self.content}
+
+
+@dataclass(frozen=True)
+class HardwareProfile:
+    tier: int
+    physical_cores: int
+    ram_gb: float
+    vram_gb: float
+    gpu_name: str | None
+    model_candidates: tuple[str, ...]
+    num_ctx: int
+    num_thread: int
+
+    @property
+    def preferred_model(self) -> str:
+        return self.model_candidates[0]
+
+
+@dataclass(frozen=True)
+class CommandResult:
+    args: tuple[str, ...]
+    returncode: int
+    stdout: str
+    stderr: str
+    duration_s: float
+    timed_out: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return self.returncode == 0 and not self.timed_out
+
+    @property
+    def output(self) -> str:
+        return (self.stdout + ("\n" + self.stderr if self.stderr else "")).strip()
+
+
+@dataclass
+class PatchResult:
+    ok: bool
+    applied: int = 0
+    files: list[str] = field(default_factory=list)
+    error: str = ""
+    rolled_back: bool = False
+
+
+@dataclass
+class CodingOutcome:
+    success: bool
+    attempts: int
+    files_changed: list[str] = field(default_factory=list)
+    verify_output: str = ""
+    final_response: str = ""
+    history: list[str] = field(default_factory=list)
