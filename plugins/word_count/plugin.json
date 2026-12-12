@@ -1,0 +1,7 @@
+{
+  "name": "word_count",
+  "version": "1.0.0",
+  "description": "Count words and lines in project files",
+  "entry": "plugin.py",
+  "enabled": true
+}

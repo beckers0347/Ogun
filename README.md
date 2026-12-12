@@ -7,17 +7,42 @@ A local, coding-only assistant on the Qwen coder model family. It runs on anythi
 
 ```
 ogun/
-  core/       model tiering, hardware probe, LLM transport, workspace primitives, shared types
+  core/       model tiering, hardware probe, LLM transport, workspace primitives, shared types,
+              MCP client, plugin and skill registries, layer boundary check
   coding/     coding engine (imports only ogun.core)
     training/ dataset ingest -> curation -> QLoRA SFT + DPO -> GGUF + Modelfile
   ui/         desktop app (tkinter); controller.py holds the testable, tkinter-free logic
   cli.py      entry point (a future ogun/chat package plugs in as another --mode)
+plugins/      drop-in Python tool plugins (see plugins/README.md)
+skills/       markdown skills (SKILL.md)
 tests/        fast CPU tests, LLM mocked
 ```
 
-Layer rules (enforced by `python -m ogun.coding.boundary_check` and the tests):
-`core` imports no other ogun layer; `coding` imports only `core`; `ui` may use `core` and
-`coding`; a future `chat` must not import `coding` or `ui`.
+Layers form a one-way graph, enforced by `python -m ogun.core.boundary_check` and the tests:
+
+```
+core  ->  reasoning  ->  coding  ->  ui / cli
+```
+
+`core` imports no other ogun layer; `reasoning` imports `core`; `coding` imports `core` and
+`reasoning`; `ui` and `cli` may use all three. A future `chat` sits beside `coding` and may not
+import it. Any new layer must be registered in `ogun/core/boundary_check.py`.
+
+## Extensions: MCP servers, plugins, skills
+
+All three load lazily, and none of them adds text to the static system prompt.
+
+- **MCP** (`ogun/core/mcp.py`): servers are listed in `ogun.mcp.json` (`mcpServers`, same
+  shape as other MCP hosts). stdio, Streamable HTTP and legacy SSE servers are supported. Reading
+  the config starts nothing; a server is launched or connected the first time one of its tools
+  is listed or called, and `MCPRegistry.shutdown_all()` stops them.
+- **Plugins** (`ogun/core/plugins.py`): `plugins/<name>/plugin.json` + `plugin.py` with
+  `@ogun_tool` functions. Manifests are read at startup; code is imported on first use. See
+  [plugins/README.md](plugins/README.md).
+- **Skills** (`ogun/core/skills.py`): `skills/<name>/SKILL.md` with `name`, `description`,
+  `triggers`, `allowed_tools` frontmatter. Only the frontmatter is read at startup; the body and
+  extra files load on `/skill <name>` or when the triggers match a task. Starter skill:
+  `skills/refactor-safe`.
 
 ## Hardware tiers
 
