@@ -98,3 +98,65 @@ def test_ruff_gate_catches_undefined_name(tmp_path):
     assert out.success and out.attempts == 2
     repair = llm.calls[1][0][1].content
     assert "ruff:" in repair and "F821" in repair
+
+
+def test_new_file_created_alongside_edit_and_verified(tmp_path):
+    ws = make_ws(tmp_path)
+    events = []
+    reply = (block("calc.py", "    return a - b\n", "    return a + b\n")
+             + block("utils/strings.py", "", "def shout(s):\n    return s.upper()\n"))
+    out = CodingLoop(FakeLLM([reply]), ws, LoopConfig(use_ruff=False), on_event=events.append).run("fix add, add shout")
+    assert out.success and sorted(out.files_changed) == ["calc.py", "utils/strings.py"]
+    patch = next(e for e in events if e.step.value == "patch")
+    assert patch.data["created"] == ["utils/strings.py"]
+    assert patch.data["diffs"]["utils/strings.py"].startswith("--- /dev/null")
+    syntax = next(e for e in events if e.step.value == "syntax")
+    assert "utils/strings.py" in syntax.data["files"]
+
+
+def test_new_file_ruff_failure_repairs_then_rollback_removes_it(tmp_path):
+    import shutil
+
+    import pytest
+
+    if not shutil.which("ruff"):
+        pytest.skip("ruff not installed")
+    ws = make_ws(tmp_path)
+    bad = block("pkg/new_mod.py", "", "def f():\n    return undefined_name\n")
+    worse = block("pkg/new_mod.py", "    return undefined_name\n", "    return other_undefined\n")
+    worst = block("pkg/new_mod.py", "    return other_undefined\n", "    return third_undefined\n")
+    events = []
+    out = CodingLoop(FakeLLM([bad, worse, worst]), ws, LoopConfig(use_ruff=True), on_event=events.append).run("add f")
+    assert not out.success
+    lint = [e for e in events if e.step.value == "lint"]
+    assert len(lint) == 3 and all(e.ok is False for e in lint) and "F821" in lint[0].data["output"]
+    assert [e.attempt for e in events if e.step.value == "repair"] == [2, 3]
+    assert not (tmp_path / "pkg").exists()  # new file and its new folder removed on rollback
+
+
+def test_compile_check_catches_what_ast_parse_allows(tmp_path):
+    ws = make_ws(tmp_path)
+    # 'return' outside a function parses, but fails to compile.
+    llm = FakeLLM([block("calc.py", "def add(a, b):\n    return a - b\n", "return 1\n"),
+                   block("calc.py", "return 1\n", "def add(a, b):\n    return a + b\n")])
+    out = CodingLoop(llm, ws, LoopConfig(use_ruff=False)).run("fix add")
+    assert out.success and out.attempts == 2
+    assert "'return' outside function" in llm.calls[1][0][1].content
+
+
+def test_cancel_before_start_returns_cancelled(tmp_path):
+    import threading
+
+    ws = make_ws(tmp_path)
+    stop = threading.Event()
+    stop.set()
+    out = CodingLoop(FakeLLM([]), ws, cancel=stop).run("anything")
+    assert out.cancelled and not out.success
+
+
+def test_task_paths_are_read_as_context(tmp_path):
+    ws = make_ws(tmp_path)
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "notes.md").write_text("hello", encoding="utf-8")
+    ctx, _ = CodingLoop(FakeLLM([]), ws).gather_context("update docs/notes.md please")
+    assert "docs/notes.md" in ctx

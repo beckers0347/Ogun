@@ -4,6 +4,7 @@
     python -m ogun.cli --repo path/to/project                  interactive
     python -m ogun.cli --profile                               show hardware tier
     python -m ogun.cli --train-dry-run                         show the training plan
+    python -m ogun.cli --gui                                   desktop app (same as python -m ogun.ui)
 """
 
 from __future__ import annotations
@@ -18,7 +19,8 @@ from ogun.core.config import OLLAMA_SERVER_ENV, OgunConfig
 from ogun.core.llm_client import LLMClient, LLMError
 from ogun.core.workspace import Workspace
 
-# Domain registry. A future ``ogun.chat`` package registers itself here as "chat".
+# Domain registry. A future ``ogun.chat`` package registers itself here as "chat"
+# (and gets its own tab in ogun.ui). Nothing else needs to change.
 MODES = ("coding",)
 
 
@@ -34,6 +36,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--mode", choices=MODES, default="coding")
     ap.add_argument("--profile", action="store_true", help="print the hardware profile and exit")
     ap.add_argument("--train-dry-run", action="store_true", help="print the training plan and exit")
+    ap.add_argument("--gui", action="store_true", help="open the desktop app")
     return ap
 
 
@@ -52,6 +55,24 @@ def _print_profile(cfg: OgunConfig) -> None:
     print(json.dumps(info, indent=2))
 
 
+def print_event(ev) -> None:
+    """CLI renderer for structured loop events: tokens to stdout, steps to stderr."""
+    from ogun.coding.events import Step
+
+    if ev.step is Step.TOKEN:
+        sys.stdout.write(ev.data.get("text", ""))
+        sys.stdout.flush()
+        return
+    if ev.step is Step.RESPONSE:
+        print()
+        return
+    mark = {True: "ok ", False: "ERR", None: "..."}[ev.ok]
+    attempt = f"#{ev.attempt} " if ev.attempt else ""
+    print(f"[ogun] {mark} {attempt}{ev.step.value}: {ev.message}", file=sys.stderr)
+    if ev.ok is False and ev.step.value in ("lint", "test") and ev.data.get("output"):
+        print(ev.data["output"][-2000:], file=sys.stderr)
+
+
 def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     from ogun.coding.loop import CodingLoop, LoopConfig
 
@@ -61,7 +82,7 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         client, Workspace(args.repo),
         LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd,
                    rollback_on_failure=not args.keep_failed),
-        log=lambda m: print(f"[ogun] {m}", file=sys.stderr),
+        on_event=print_event,
     )
     print(f"[ogun] tier {prof.tier} | model {client.model} | ctx {prof.num_ctx} | threads {prof.num_thread}",
           file=sys.stderr)
@@ -72,7 +93,6 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         except LLMError as exc:
             print(f"[ogun] {exc}\nStart Ollama with:  ollama serve", file=sys.stderr)
             return 2
-        print(out.final_response)
         status = "verified" if out.success else "FAILED"
         print(f"\n[ogun] {status} after {out.attempts} attempt(s); files: {', '.join(out.files_changed) or 'none'}",
               file=sys.stderr)
@@ -99,6 +119,10 @@ def main(argv: list[str] | None = None) -> int:
     cfg = OgunConfig.from_env()
     if args.model:
         cfg.model_override = args.model
+    if args.gui:
+        from ogun.ui.app import main as gui_main
+
+        return gui_main()
     if args.profile:
         _print_profile(cfg)
         return 0

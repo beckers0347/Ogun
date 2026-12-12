@@ -49,6 +49,11 @@ def _diagnose(path: str, content: str, search: str) -> str:
             f"{best_at + 1}-{best_at + n}:\n{excerpt}")
 
 
+def unified_diff(path: str, before: str, after: str) -> str:
+    return "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
+                                        fromfile=f"a/{path}" if before else "/dev/null", tofile=f"b/{path}"))
+
+
 class Patcher:
     def __init__(self, workspace: Workspace):
         self.ws = workspace
@@ -61,8 +66,18 @@ class Patcher:
             path = self.ws.resolve(rel)
             if text is None:
                 path.unlink(missing_ok=True)
+                self._prune_empty_dirs(path.parent)
             else:
                 self.ws.write(rel, text)
+
+    def _prune_empty_dirs(self, folder) -> None:
+        """Remove folders a rolled-back new file created, up to the workspace root."""
+        while folder != self.ws.root and self.ws.root in folder.parents:
+            try:
+                folder.rmdir()  # only succeeds when empty
+            except OSError:
+                return
+            folder = folder.parent
 
     def apply_text(self, text: str) -> PatchResult:
         blocks = parse_blocks(text)
@@ -104,4 +119,6 @@ class Patcher:
         except OSError as exc:
             self.restore({p: originals[p] for p in written})
             return PatchResult(ok=False, error=f"Write failed: {exc}", rolled_back=True)
-        return PatchResult(ok=True, applied=len(blocks), files=sorted(pending))
+        created = sorted(p for p in pending if originals[p] is None)
+        diffs = {p: unified_diff(p, originals[p] or "", pending[p]) for p in sorted(pending)}
+        return PatchResult(ok=True, applied=len(blocks), files=sorted(pending), created=created, diffs=diffs)

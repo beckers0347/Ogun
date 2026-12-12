@@ -34,3 +34,14 @@ def test_detects_core_importing_coding(tmp_path):
 def test_detects_chat_importing_coding(tmp_path):
     root = _fake_pkg(tmp_path, {"chat/__init__.py": "", "chat/bot.py": "from ogun.coding.patcher import Patcher\n"})
     assert len(boundary_check.check(root)) == 1
+
+
+def test_ui_layer_rules(tmp_path):
+    root = _fake_pkg(tmp_path, {
+        "core/x.py": "from ogun.ui import app\n",
+        "coding/y.py": "from ..ui.controller import Controller\n",
+        "ui/ok.py": "from ogun.coding.loop import CodingLoop\nfrom ogun.core import hardware\n",
+        "ui/bad.py": "from ogun import cli\n",
+    })
+    found = {line.split(":")[0] for line in boundary_check.check(root)}
+    assert found == {"ogun/core/x.py", "ogun/coding/y.py", "ogun/ui/bad.py"}

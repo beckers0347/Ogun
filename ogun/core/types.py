@@ -58,6 +58,8 @@ class PatchResult:
     files: list[str] = field(default_factory=list)
     error: str = ""
     rolled_back: bool = False
+    created: list[str] = field(default_factory=list)
+    diffs: dict[str, str] = field(default_factory=dict)  # path -> unified diff
 
 
 @dataclass
@@ -68,3 +70,4 @@ class CodingOutcome:
     verify_output: str = ""
     final_response: str = ""
     history: list[str] = field(default_factory=list)
+    cancelled: bool = False

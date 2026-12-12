@@ -10,12 +10,14 @@ ogun/
   core/       model tiering, hardware probe, LLM transport, workspace primitives, shared types
   coding/     coding engine (imports only ogun.core)
     training/ dataset ingest -> curation -> QLoRA SFT + DPO -> GGUF + Modelfile
+  ui/         desktop app (tkinter); controller.py holds the testable, tkinter-free logic
   cli.py      entry point (a future ogun/chat package plugs in as another --mode)
 tests/        fast CPU tests, LLM mocked
 ```
 
 Layer rules (enforced by `python -m ogun.coding.boundary_check` and the tests):
-`core` never imports `coding`/`chat`; `chat` never imports `coding`.
+`core` imports no other ogun layer; `coding` imports only `core`; `ui` may use `core` and
+`coding`; a future `chat` must not import `coding` or `ui`.
 
 ## Hardware tiers
 
@@ -27,6 +29,18 @@ Layer rules (enforced by `python -m ogun.coding.boundary_check` and the tests):
 
 `num_thread` is capped at physical cores. For a smaller, cache-friendly KV cache, start the
 Ollama server with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`.
+
+## Desktop app
+
+Double-click `Launch_Ogun.bat` (or run `python -m ogun.ui`, or `python -m ogun.cli --gui`).
+
+- Pick the project folder, choose an installed model (the hardware tier picks a default), and
+  optionally set a verify command such as `python -m pytest -q`.
+- Type a task and press Enter (Shift+Enter for a new line). The left pane streams the model's
+  reply; the right pane shows files read, the diffs applied, and syntax / ruff / test results for
+  each attempt and repair turn.
+- Stop cancels between steps or mid-reply and rolls changes back. The window never blocks: all
+  work runs on a background thread.
 
 ## Use
 

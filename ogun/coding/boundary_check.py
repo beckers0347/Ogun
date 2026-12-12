@@ -1,8 +1,9 @@
 """Static import guard for the layer rules:
 
-    core   must not import coding or chat
-    chat   must not import coding
+    core   must not import coding, chat, ui or cli
     coding may import core only (among ogun packages)
+    chat   must not import coding, ui or cli   (future sibling of coding)
+    ui     is presentation: may import core and coding, but not cli
 """
 
 from __future__ import annotations
@@ -13,9 +14,10 @@ from pathlib import Path
 
 PACKAGE = "ogun"
 FORBIDDEN: dict[str, frozenset[str]] = {
-    "core": frozenset({"coding", "chat", "cli"}),
-    "chat": frozenset({"coding"}),
-    "coding": frozenset({"chat", "cli"}),
+    "core": frozenset({"coding", "chat", "ui", "cli"}),
+    "coding": frozenset({"chat", "ui", "cli"}),
+    "chat": frozenset({"coding", "ui", "cli"}),
+    "ui": frozenset({"cli"}),
 }
 
 
