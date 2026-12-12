@@ -7,6 +7,8 @@
     python -m ogun.cli --gui                                   desktop app (same as python -m ogun.ui)
     python -m ogun.cli --scope milestones "build a ..."        force a staged multi-milestone build
     python -m ogun.cli --fetch-grammars                        download tree-sitter grammars (optional)
+    python -m ogun.cli --list-mcp --list-plugins --list-skills inspect extensions (starts nothing)
+    python -m ogun.cli --propose-upgrade                       review one reasoning upgrade, apply on y
 """
 
 from __future__ import annotations
@@ -43,6 +45,13 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--profile", action="store_true", help="print the hardware profile and exit")
     ap.add_argument("--train-dry-run", action="store_true", help="print the training plan and exit")
     ap.add_argument("--gui", action="store_true", help="open the desktop app")
+    ap.add_argument("--list-mcp", action="store_true", help="list configured MCP servers and exit")
+    ap.add_argument("--list-plugins", action="store_true", help="list discovered plugins and exit")
+    ap.add_argument("--list-skills", action="store_true", help="list indexed skills and exit")
+    ap.add_argument("--propose-upgrade", action="store_true",
+                    help="propose one reasoning upgrade, show it, and apply it only if you answer y")
+    ap.add_argument("--ogun-root", help="Ogun install folder with skills/, plugins/, ogun.mcp.json and "
+                                        "ogun/reasoning (default: this checkout)")
     ap.add_argument("--fetch-grammars", action="store_true",
                     help="download tree-sitter grammars for C++/TS/JS/Rust/C#/Lua (needs tree-sitter-language-pack)")
     return ap
@@ -84,6 +93,88 @@ def print_event(ev) -> None:
         print(ev.data["output"][-2000:], file=sys.stderr)
     elif ev.ok is False and ev.step is Step.CRITIQUING and ev.data.get("report"):
         print(ev.data["report"], file=sys.stderr)
+
+
+def _ogun_root(args: argparse.Namespace):
+    from pathlib import Path
+
+    from ogun.coding.extensions_bridge import OGUN_ROOT
+
+    return Path(args.ogun_root).resolve() if args.ogun_root else OGUN_ROOT
+
+
+def _list_extensions(args: argparse.Namespace, kinds: tuple[str, ...]) -> int:
+    """Print MCP servers, plugins and/or skills. Reads config only: nothing starts."""
+    from ogun.coding.extensions_bridge import ExtensionBridge
+
+    root = _ogun_root(args)
+    rows = ExtensionBridge.from_root(root, Workspace(root)).inventory(kinds)
+    titles = {"mcp": "MCP servers", "plugin": "Plugins", "skill": "Skills"}
+    files = {"mcp": "ogun.mcp.json", "plugin": "plugins/", "skill": "skills/"}
+    for kind in kinds:
+        mine = [r for r in rows if r.kind == kind]
+        print(f"{titles[kind]} ({len(mine)}) from {root / files[kind]}")
+        if not mine:
+            print("  (none)")
+        width = max((len(r.name) for r in mine), default=0)
+        status_w = max((len(r.status) for r in mine), default=0)
+        for r in mine:
+            print(f"  {r.name:<{width}}  {r.status:<{status_w}}  {r.detail}")
+    return 1 if any(r.status == "error" for r in rows) else 0
+
+
+def _evolution_llm(cfg: OgunConfig, args: argparse.Namespace):
+    """The model that drafts upgrade proposals (replaced in tests)."""
+    return LLMClient(cfg, hardware.probe(), model=args.model)
+
+
+def _ask_yes(prompt: str) -> bool:
+    try:
+        return input(prompt).strip().lower() in ("y", "yes")
+    except EOFError:  # no terminal: never treat silence as consent
+        return False
+
+
+def _propose_upgrade(args: argparse.Namespace, cfg: OgunConfig) -> int:
+    from ogun.reasoning.self_evolve import SelfEvolutionEngine, UpgradeRejected, UpgradeStale
+
+    root = _ogun_root(args)
+    engine = SelfEvolutionEngine(root, llm=_evolution_llm(cfg, args))
+    print(f"[ogun] reading failure logs and ogun/reasoning under {root} (nothing will change without your yes)",
+          file=sys.stderr)
+    try:
+        proposal = engine.propose_upgrade()
+    except LLMError as exc:
+        print(f"[ogun] model unavailable ({exc}); proposing from failure logs only", file=sys.stderr)
+        engine.llm = None
+        proposal = engine.propose_upgrade()
+    if not proposal.valid:
+        print(f"No upgrade to propose: {'; '.join(proposal.problems) or 'no applicable change'}")
+        return 0
+    print(f"Upgrade {proposal.id}\nTarget:           {proposal.target}\nFiles:            {', '.join(proposal.files)}")
+    print(f"Why:              {proposal.rationale}\nExpected benefit: {proposal.expected_benefit}\n")
+    print(engine.preview_diff(proposal) or proposal.edit)
+    if not _ask_yes("Apply this upgrade? It will be verified with pytest, ruff and the boundary check, "
+                    "and rolled back if any fails. [y/N] "):
+        try:
+            engine.apply_upgrade(proposal, user_approved=False)
+        except UpgradeRejected:
+            pass  # records the refusal in the evolution log
+        print("Rejected. Nothing was changed.")
+        return 0
+    print("[ogun] applying and verifying…", file=sys.stderr)
+    try:
+        result = engine.apply_upgrade(proposal, user_approved=True)
+    except UpgradeStale as exc:
+        print(f"Not applied: {exc}")
+        return 1
+    for check in result.checks:
+        print(f"  {'ok  ' if check.ok else 'FAIL'}  {check.name}")
+        if not check.ok and check.output:
+            print("\n".join("        " + line for line in check.output.strip().splitlines()[-15:]))
+    print(("Applied and verified: " if result.applied else
+           "Rolled back, nothing kept: " if result.rolled_back else "Not applied: ") + result.message)
+    return 0 if result.applied else 1
 
 
 def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
@@ -148,6 +239,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.profile:
         _print_profile(cfg)
         return 0
+    kinds = tuple(k for k, on in (("mcp", args.list_mcp), ("plugin", args.list_plugins),
+                                  ("skill", args.list_skills)) if on)
+    if kinds:
+        return _list_extensions(args, kinds)
+    if args.propose_upgrade:
+        return _propose_upgrade(args, cfg)
     if args.fetch_grammars:
         from ogun.coding.repo_map import fetch_grammars
 

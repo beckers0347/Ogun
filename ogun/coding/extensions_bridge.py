@@ -52,6 +52,16 @@ class ToolSpecView:
 
 
 @dataclass(frozen=True)
+class ExtensionRow:
+    """One line of the extensions inventory shown by the CLI and the desktop app."""
+
+    kind: str     # "mcp" | "plugin" | "skill"
+    name: str
+    status: str   # e.g. "running", "starts on first use", "disabled", "loaded", "ready", "error"
+    detail: str
+
+
+@dataclass(frozen=True)
 class ToolOutcome:
     name: str
     ok: bool
@@ -80,13 +90,50 @@ class ExtensionBridge:
         self.mcp, self.plugins, self.skills = mcp, plugins, skills
         self.max_output_chars = max_output_chars
         self.max_calls_per_turn = max_calls_per_turn
+        self.load_errors: dict[str, str] = {}
 
     @classmethod
     def from_root(cls, root: str | Path, workspace: Workspace, **kw: Any) -> ExtensionBridge:
-        """Ogun's own extensions (ogun.mcp.json, plugins/, skills/ under ``root``). Starts nothing."""
+        """Ogun's own extensions (ogun.mcp.json, plugins/, skills/ under ``root``). Starts nothing.
+        A broken ogun.mcp.json disables MCP and is reported in ``load_errors``."""
         root = Path(root)
-        return cls(MCPRegistry.from_config(root / "ogun.mcp.json"), PluginRegistry([root / "plugins"], workspace),
-                   SkillRegistry([root / "skills"]), **kw)
+        errors: dict[str, str] = {}
+        try:
+            mcp = MCPRegistry.from_config(root / "ogun.mcp.json")
+        except MCPError as exc:
+            mcp, errors["ogun.mcp.json"] = MCPRegistry(), str(exc)
+        bridge = cls(mcp, PluginRegistry([root / "plugins"], workspace), SkillRegistry([root / "skills"]), **kw)
+        bridge.load_errors = errors
+        return bridge
+
+    def inventory(self, kinds: tuple[str, ...] = ("mcp", "plugin", "skill")) -> list[ExtensionRow]:
+        """Status of every configured extension. Reads only: starts and imports nothing."""
+        rows: list[ExtensionRow] = []
+        if "mcp" in kinds:
+            rows += [ExtensionRow("mcp", name, "error", err) for name, err in self.load_errors.items()]
+            if self.mcp is not None:
+                for name in self.mcp.names:
+                    client = self.mcp.clients[name]
+                    spec = client.spec
+                    status = ("disabled" if spec.disabled else "running" if client.started
+                              else "starts on first use")
+                    where = spec.url if spec.transport != "stdio" else " ".join([spec.command or "", *spec.args])
+                    rows.append(ExtensionRow("mcp", name, status, f"{spec.transport}: {where}".strip()))
+        if "plugin" in kinds and self.plugins is not None:
+            loaded = set(self.plugins.loaded())
+            for name in sorted(self.plugins.manifests):
+                m = self.plugins.manifests[name]
+                status = "disabled" if not m.enabled else "loaded" if name in loaded else "ready"
+                rows.append(ExtensionRow("plugin", name, status, f"v{m.version} {m.description}".strip()))
+            rows += [ExtensionRow("plugin", n, "error", e) for n, e in sorted(self.plugins.errors.items())]
+        if "skill" in kinds and self.skills is not None:
+            for name in self.skills.names:
+                h = self.skills.headers[name]
+                status = "loaded" if self.skills.is_loaded(name) else "indexed"
+                triggers = f" (triggers: {', '.join(h.triggers)})" if h.triggers else ""
+                rows.append(ExtensionRow("skill", name, status, h.description + triggers))
+            rows += [ExtensionRow("skill", n, "error", e) for n, e in sorted(self.skills.errors.items())]
+        return rows
 
     # ------------------------------------------------------------------ skills
     def resolve_skills(self, task: str) -> tuple[list[Skill], str]:

@@ -19,7 +19,17 @@ from tkinter import filedialog, messagebox, ttk
 from ogun.coding.events import LoopEvent, Step
 from ogun.core.types import CodingOutcome
 
-from .controller import Controller, RunRequest, State, UiMessage, format_event, tier_badge
+from .controller import (
+    ROADMAP_STEPS,
+    Controller,
+    PendingUpgrade,
+    RunRequest,
+    State,
+    UiMessage,
+    UpgradeState,
+    format_event,
+    tier_badge,
+)
 
 POLL_MS = 50
 SETTINGS = Path.home() / ".ogun" / "ui_settings.json"
@@ -31,6 +41,7 @@ C = {
 }
 MONO = ("Cascadia Mono", 10) if os.name == "nt" else ("Menlo", 11)
 UI = ("Segoe UI", 10) if os.name == "nt" else ("Helvetica", 11)
+SCOPES = {"Auto": "auto", "Quick edit": "single", "Build in milestones": "milestones"}
 _MARKER = re.compile(r"^(<{7} SEARCH|={7}|>{7} REPLACE)\s*$", re.MULTILINE)
 
 
@@ -82,6 +93,18 @@ def apply_theme(root: tk.Tk) -> None:
         style.map(f"{orient}.TScrollbar", background=[("active", C["muted"]), ("pressed", C["accent"])])
     style.configure("TPanedwindow", background=C["bg"])
     style.configure("Status.TLabel", background=C["panel"], foreground=C["muted"], padding=(10, 3))
+    style.configure("TNotebook", background=C["panel"], borderwidth=0, tabmargins=(8, 6, 8, 0))
+    style.configure("TNotebook.Tab", background=C["field"], foreground=C["muted"], padding=(12, 5), borderwidth=0)
+    style.map("TNotebook.Tab", background=[("selected", C["panel"])], foreground=[("selected", C["accent_hi"])])
+    style.configure("Treeview", background=C["panel"], fieldbackground=C["panel"], foreground=C["fg"],
+                    bordercolor=C["border"], rowheight=24)
+    style.map("Treeview", background=[("selected", C["accent"])], foreground=[("selected", "#ffffff")])
+    style.configure("Treeview.Heading", background=C["field"], foreground=C["muted"], relief="flat")
+
+
+def diff_tag(line: str) -> str:
+    return ("hunk" if line.startswith("@@") else "dim" if line.startswith(("---", "+++"))
+            else "add" if line.startswith("+") else "del" if line.startswith("-") else "dim")
 
 
 def text_widget(parent: tk.Widget, **kw) -> tk.Text:
@@ -99,6 +122,7 @@ def text_widget(parent: tk.Widget, **kw) -> tk.Text:
     t.tag_configure("del", foreground=C["del"])
     t.tag_configure("hunk", foreground=C["accent"])
     t.tag_configure("dim", foreground=C["muted"])
+    t.tag_configure("head", foreground=C["muted"], font=(UI[0], 9, "bold"), spacing1=6)
     return t
 
 
@@ -110,6 +134,8 @@ class OgunApp:
         self.repo = tk.StringVar(value=self.settings.get("repo") or os.getcwd())
         self.model = tk.StringVar(value=self.settings.get("model", ""))
         self.test_cmd = tk.StringVar(value=self.settings.get("test_command", ""))
+        self.scope = tk.StringVar(value=self.settings.get("scope", "Auto"))
+        self.upgrade_dialog: UpgradeDialog | None = None
         self.badge = tk.StringVar(value="Probing hardware…")
         self.status = tk.StringVar(value="Ready")
         self._streamed = False
@@ -122,6 +148,7 @@ class OgunApp:
         self._build()
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.ctl.load_models()
+        self.ctl.load_extensions()
         root.after(POLL_MS, self._poll)
 
     # ---------------------------------------------------------------- layout
@@ -141,8 +168,12 @@ class OgunApp:
         row2.pack(fill="x")
         ttk.Label(row2, text="Verify command", style="Muted.TLabel").pack(side="left", padx=(0, 8))
         ttk.Entry(row2, textvariable=self.test_cmd, width=48).pack(side="left")
-        ttk.Label(row2, text="optional, e.g. python -m pytest -q   •   syntax check, compile and ruff always run",
-                  style="Muted.TLabel").pack(side="left", padx=12)
+        ttk.Label(row2, text="optional; syntax, compile and ruff always run", style="Muted.TLabel").pack(
+            side="left", padx=12)
+        ttk.Label(row2, text="Scope", style="Muted.TLabel").pack(side="left", padx=(8, 8))
+        ttk.Combobox(row2, textvariable=self.scope, values=list(SCOPES), state="readonly", width=20).pack(side="left")
+        self.upgrade_btn = ttk.Button(row2, text="Review Reasoning Upgrade", command=self.review_upgrade)
+        self.upgrade_btn.pack(side="right")
 
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=12)
@@ -167,14 +198,46 @@ class OgunApp:
         self.run_btn.pack(side="right")
         panes.add(left, weight=3)
 
-        right = ttk.Frame(panes, style="Panel.TFrame")
-        ttk.Label(right, text="PATCH & VERIFICATION", style="Head.TLabel").pack(anchor="w", padx=10, pady=(8, 4))
-        self.inspector = self._scrolled(right)
+        right = ttk.Notebook(panes)
+        roadmap_tab = ttk.Frame(right, style="Panel.TFrame")
+        self.roadmap_text = self._scrolled(roadmap_tab)
+        verify_tab = ttk.Frame(right, style="Panel.TFrame")
+        self.inspector = self._scrolled(verify_tab)
         self.inspector.configure(wrap="none")
+        right.add(roadmap_tab, text="Roadmap & Plan")
+        right.add(verify_tab, text="Verification & Critic")
+        right.add(self._build_extensions(right), text="Extensions")
+        self.tabs = right
         panes.add(right, weight=2)
 
         ttk.Label(self.root, textvariable=self.status, style="Status.TLabel").pack(fill="x", side="bottom")
         self.prompt.focus_set()
+
+    def _build_extensions(self, parent: tk.Widget) -> ttk.Frame:
+        tab = ttk.Frame(parent, style="Panel.TFrame")
+        bar = ttk.Frame(tab, style="Panel.TFrame", padding=(8, 8, 8, 4))
+        bar.pack(fill="x")
+        ttk.Label(bar, text="MCP servers, plugins and skills (nothing starts until a task needs it)",
+                  style="Head.TLabel").pack(side="left")
+        ttk.Button(bar, text="Reload", command=self.reload_extensions).pack(side="right")
+        ttk.Button(bar, text="Use skill", command=self.use_skill).pack(side="right", padx=6)
+        frame = ttk.Frame(tab, style="Panel.TFrame")
+        frame.pack(fill="both", expand=True, padx=8, pady=(0, 8))
+        tree = ttk.Treeview(frame, columns=("kind", "status", "detail"), show="tree headings", selectmode="browse")
+        tree.heading("#0", text="Name")
+        tree.column("#0", width=150, stretch=False)
+        for col, width in (("kind", 60), ("status", 130), ("detail", 360)):
+            tree.heading(col, text=col.capitalize())
+            tree.column(col, width=width, stretch=col == "detail")
+        tree.tag_configure("error", foreground=C["fail"])
+        tree.tag_configure("running", foreground=C["ok"])
+        tree.bind("<Double-1>", lambda _e: self.use_skill())
+        scroll = ttk.Scrollbar(frame, orient="vertical", command=tree.yview)
+        tree.configure(yscrollcommand=scroll.set)
+        scroll.pack(side="right", fill="y")
+        tree.pack(side="left", fill="both", expand=True)
+        self.ext_tree = tree
+        return tab
 
     def _scrolled(self, parent: tk.Widget) -> tk.Text:
         frame = ttk.Frame(parent, style="Panel.TFrame")
@@ -202,13 +265,27 @@ class OgunApp:
         for m in _MARKER.finditer(body):
             self.transcript.tag_add("marker", f"{start}+{m.start()}c", f"{start}+{m.end()}c")
 
-    def _append_diff(self, diff: str) -> None:
+    def _append_diff(self, diff: str, widget: tk.Text | None = None) -> None:
+        widget = widget or self.inspector
         for line in diff.splitlines(keepends=True):
-            tag = ("hunk" if line.startswith("@@") else "dim" if line.startswith(("---", "+++"))
-                   else "add" if line.startswith("+") else "del" if line.startswith("-") else "dim")
-            self._append(self.inspector, line, tag)
+            self._append(widget, line, diff_tag(line))
         if diff and not diff.endswith("\n"):
-            self._append(self.inspector, "\n")
+            self._append(widget, "\n")
+
+    def _render_roadmap(self) -> None:
+        w = self.roadmap_text
+        w.configure(state="normal")
+        w.delete("1.0", "end")
+        for text, tag in self.ctl.roadmap.lines():
+            w.insert("end", text, tag)
+        w.configure(state="disabled")
+
+    def _render_extensions(self) -> None:
+        tree = self.ext_tree
+        tree.delete(*tree.get_children())
+        for row in self.ctl.extensions:
+            tag = "error" if row.status == "error" else "running" if row.status in ("running", "loaded") else ""
+            tree.insert("", "end", text=row.name, values=(row.kind, row.status, row.detail), tags=(tag,))
 
     def _set_running(self, running: bool) -> None:
         self.run_btn.configure(state="disabled" if running else "normal")
@@ -236,7 +313,8 @@ class OgunApp:
             messagebox.showerror("Ogun", f"Project folder not found:\n{self.repo.get()}")
             return
         req = RunRequest(task=task, repo=self.repo.get(), model=self.model.get().strip() or None,
-                         test_command=self.test_cmd.get().strip() or None)
+                         test_command=self.test_cmd.get().strip() or None,
+                         scope=SCOPES.get(self.scope.get(), "auto"))
         if self.ctl.start(req):
             self.prompt.delete("1.0", "end")
             self._append(self.transcript, f"▸ {task}\n", "user")
@@ -244,7 +322,10 @@ class OgunApp:
             self._started = time.monotonic()
             self._set_running(True)
             self.status.set(f"Running in {req.repo}")
-            save_settings({"repo": req.repo, "model": self.model.get(), "test_command": self.test_cmd.get()})
+            self._render_roadmap()
+            self.tabs.select(0)
+            save_settings({"repo": req.repo, "model": self.model.get(), "test_command": self.test_cmd.get(),
+                           "scope": self.scope.get()})
 
     def stop(self) -> None:
         self.ctl.stop()
@@ -257,8 +338,47 @@ class OgunApp:
             w.configure(state="disabled")
 
     def close(self) -> None:
-        self.ctl.stop()
+        if self.ctl.upgrade_state is UpgradeState.APPLYING:
+            self._info("Ogun", "An approved upgrade is being verified. Close Ogun after it finishes, so a "
+                               "failed check can still roll the change back.")
+            return
+        if self.upgrade_dialog is not None:
+            self.upgrade_dialog.reject()
+        self.status.set("Stopping…")
+        self.ctl.shutdown(timeout=15.0)  # let a running task stop and roll back first
         self.root.destroy()
+
+    def reload_extensions(self) -> None:
+        self.status.set("Reloading extensions…")
+        self.ctl.load_extensions()
+
+    def use_skill(self) -> None:
+        """Put ``/skill <name>`` at the start of the prompt for the selected skill."""
+        selected = self.ext_tree.selection()
+        if not selected:
+            self.status.set("Select a skill in the Extensions tab first")
+            return
+        item = self.ext_tree.item(selected[0])
+        if item["values"][0] != "skill":
+            self.status.set("Only skills can be invoked from here; tools are offered when the plan needs them")
+            return
+        current = self.prompt.get("1.0", "end").strip()
+        current = re.sub(r"^/skill\s+\S+\s*", "", current)
+        self.prompt.delete("1.0", "end")
+        self.prompt.insert("1.0", f"/skill {item['text']} {current}")
+        self.prompt.focus_set()
+
+    def review_upgrade(self) -> None:
+        if self.ctl.propose_upgrade(self.model.get().strip() or None):
+            self.upgrade_btn.configure(state="disabled")
+            self.status.set("Preparing a reasoning upgrade proposal (reads failure logs, changes nothing)…")
+
+    def _open_upgrade_dialog(self, pending: PendingUpgrade) -> None:
+        self.upgrade_dialog = UpgradeDialog(self, pending)
+
+    @staticmethod
+    def _info(title: str, text: str) -> None:
+        messagebox.showinfo(title, text)
 
     # ---------------------------------------------------------------- queue
     def _poll(self) -> None:
@@ -286,9 +406,41 @@ class OgunApp:
         elif msg.kind == "error":
             self._append(self.inspector, f"error         {msg.payload}\n", "fail")
             self._set_running(False)
-            self.status.set("Error — see the inspector")
+            self.status.set("Error — see the Verification & Critic tab")
+        elif msg.kind == "extensions":
+            self._render_extensions()
+            errors = sum(1 for r in self.ctl.extensions if r.status == "error")
+            self.status.set(f"{len(self.ctl.extensions)} extension(s) found" + (f", {errors} with errors" if errors else ""))
+        elif msg.kind == "proposal":
+            pending: PendingUpgrade = msg.payload
+            if self.ctl.upgrade_state is UpgradeState.AWAITING:
+                self.status.set("Upgrade proposed: review it and approve or reject")
+                self._open_upgrade_dialog(pending)
+            else:
+                self.upgrade_btn.configure(state="normal")
+                reason = "; ".join(pending.proposal.problems) or "no applicable change"
+                self.status.set(f"No upgrade proposed: {reason}")
+                self._info("Reasoning upgrade", f"Nothing to apply.\n\n{reason}\n\n{pending.note}".strip())
+        elif msg.kind == "upgrade_result":
+            result = msg.payload
+            self.upgrade_btn.configure(state="normal")
+            self.status.set(("Upgrade applied and verified: " if result.applied else "Upgrade not applied: ")
+                            + result.message)
+            if self.upgrade_dialog is not None:
+                self.upgrade_dialog.show_result(result)
+        elif msg.kind == "upgrade_rejected":
+            self.upgrade_btn.configure(state="normal")
+            self.status.set("Upgrade rejected; nothing was changed")
+        elif msg.kind == "upgrade_error":
+            self.upgrade_btn.configure(state="normal")
+            self.status.set(str(msg.payload))
+            if self.upgrade_dialog is not None:
+                self.upgrade_dialog.close()
+            self._info("Reasoning upgrade", str(msg.payload))
 
     def _on_event(self, ev: LoopEvent) -> None:
+        if ev.step in ROADMAP_STEPS:
+            self._render_roadmap()  # the controller already applied the event in drain()
         if ev.step is Step.PATCHING:
             self._streamed = False
             self._reply_start = self.transcript.index("end-1c")
@@ -309,6 +461,8 @@ class OgunApp:
             out = ev.data.get("output", "")
             if out and ev.step is not Step.VERIFY_FAILED:
                 self._append(self.inspector, out[-3000:].rstrip() + "\n", "dim")
+        elif ev.step is Step.CRITIQUING and ev.ok is False and ev.data.get("report"):
+            self._append(self.inspector, ev.data["report"].rstrip() + "\n", "fail")
 
     def _on_done(self, out: CodingOutcome) -> None:
         self._set_running(False)
@@ -322,6 +476,82 @@ class OgunApp:
         else:
             kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
             self.status.set(f"Failed after {out.attempts} attempt(s), {secs:.0f}s; unfinished changes rolled back{kept}")
+
+
+class UpgradeDialog:
+    """Shows one proposal. Applies it only when the user clicks Approve & Apply."""
+
+    def __init__(self, app: OgunApp, pending: PendingUpgrade):
+        self.app = app
+        p = pending.proposal
+        top = tk.Toplevel(app.root)
+        top.title("Review reasoning upgrade")
+        top.geometry("860x620")
+        top.configure(bg=C["bg"])
+        top.transient(app.root)
+        top.protocol("WM_DELETE_WINDOW", self.reject)
+        self.top = top
+        body = ttk.Frame(top, padding=14)
+        body.pack(fill="both", expand=True)
+        rows = [("Target", p.target), ("Files", ", ".join(p.files)), ("Why", p.rationale),
+                ("Expected benefit", p.expected_benefit)]
+        if pending.note:
+            rows.append(("Note", pending.note))
+        for r, (label, value) in enumerate(rows):
+            ttk.Label(body, text=label, style="Muted.TLabel").grid(row=r, column=0, sticky="nw", padx=(0, 12), pady=2)
+            ttk.Label(body, text=value, wraplength=680, justify="left").grid(row=r, column=1, sticky="w", pady=2)
+        diff_frame = ttk.Frame(body, style="Panel.TFrame")
+        diff_frame.grid(row=len(rows), column=0, columnspan=2, sticky="nsew", pady=(10, 8))
+        body.rowconfigure(len(rows), weight=1)
+        body.columnconfigure(1, weight=1)
+        self.diff = text_widget(diff_frame, state="disabled")
+        self.diff.configure(wrap="none")
+        bar = ttk.Scrollbar(diff_frame, orient="vertical", command=self.diff.yview)
+        self.diff.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.diff.pack(side="left", fill="both", expand=True)
+        app._append_diff(pending.diff or p.edit, self.diff)
+        self.message = tk.StringVar(value="Nothing has been changed. Approving applies the diff, then runs "
+                                          "pytest, ruff and the boundary check, and rolls back if any fails.")
+        ttk.Label(body, textvariable=self.message, style="Muted.TLabel", wraplength=820).grid(
+            row=len(rows) + 1, column=0, columnspan=2, sticky="w")
+        buttons = ttk.Frame(body)
+        buttons.grid(row=len(rows) + 2, column=0, columnspan=2, sticky="e", pady=(10, 0))
+        self.reject_btn = ttk.Button(buttons, text="Reject", command=self.reject)
+        self.reject_btn.pack(side="right")
+        self.approve_btn = ttk.Button(buttons, text="Approve & Apply", style="Accent.TButton", command=self.approve)
+        self.approve_btn.pack(side="right", padx=8)
+        top.grab_set()
+
+    def approve(self) -> None:
+        if self.app.ctl.approve_upgrade():
+            self.approve_btn.configure(state="disabled")
+            self.reject_btn.configure(state="disabled")
+            self.message.set("Applying, then running pytest, ruff and the boundary check… "
+                             "(any failure rolls every change back)")
+
+    def reject(self) -> None:
+        if self.app.ctl.upgrade_state is UpgradeState.APPLYING:
+            return  # verification is running; the result will arrive shortly
+        self.app.ctl.reject_upgrade()
+        self.close()
+
+    def show_result(self, result) -> None:
+        lines = [("Applied and verified. " if result.applied else
+                  "Rolled back: nothing was kept. " if result.rolled_back else "Not applied. ") + result.message]
+        lines += [f"{'ok  ' if c.ok else 'FAIL'}  {c.name}" for c in result.checks]
+        self.message.set("\n".join(lines))
+        self.approve_btn.pack_forget()
+        self.reject_btn.configure(text="Close", state="normal", command=self.close)
+
+    def close(self) -> None:
+        if self.app.upgrade_dialog is self:
+            self.app.upgrade_dialog = None
+        try:
+            self.top.grab_release()
+            self.top.destroy()
+        except tk.TclError:
+            pass
 
 
 def main(argv: list[str] | None = None) -> int:

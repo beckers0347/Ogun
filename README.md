@@ -75,11 +75,23 @@ Double-click `Launch_Ogun.bat` (or run `python -m ogun.ui`, or `python -m ogun.c
 
 - Pick the project folder, choose an installed model (the hardware tier picks a default), and
   optionally set a verify command such as `python -m pytest -q`.
-- Type a task and press Enter (Shift+Enter for a new line). The left pane streams the model's
-  reply; the right pane shows files read, the diffs applied, and syntax / ruff / test results for
-  each attempt and repair turn.
-- Stop cancels between steps or mid-reply and rolls changes back. The window never blocks: all
-  work runs on a background thread.
+- Type a task and press Enter (Shift+Enter for a new line). Scope picks Auto, Quick edit or
+  Build in milestones. The left pane streams the model's reply. The right pane has three tabs:
+  - **Roadmap & Plan**: the milestone checklist (pending / active / verified / failed), the
+    chosen stack, the current plan's files, steps and edge cases, repairs so far and the critic's
+    verdict.
+  - **Verification & Critic**: files read, diffs applied, syntax / ruff / test results for each
+    attempt, repair turns and anything the critic blocked.
+  - **Extensions**: configured MCP servers, plugins and skills with their status. Reload re-reads
+    them; Use skill (or double-click) puts `/skill <name>` in front of your prompt.
+- **Review Reasoning Upgrade** asks Ogun for one improvement to `ogun/reasoning/`, `skills/` or
+  `plugins/` based on its failure logs, and shows the target, rationale and diff. Nothing changes
+  unless you click **Approve & Apply**; Ogun then runs pytest, ruff and the boundary check and
+  rolls back if any fails. Reject (or closing the dialog) changes nothing. Every decision is logged
+  in `.ogun/evolution_log.jsonl`.
+- Stop cancels between steps or mid-reply and rolls back the unfinished work (verified milestones
+  are kept). The window never blocks: all work runs on background threads, and closing the window
+  waits for a stop or an upgrade check to finish so nothing is left half-applied.
 
 ## Use
 
@@ -87,6 +99,8 @@ Double-click `Launch_Ogun.bat` (or run `python -m ogun.ui`, or `python -m ogun.c
 python -m ogun.cli --profile
 python -m ogun.cli --repo path/to/project "make parse_args accept --verbose" --test "python -m pytest -q"
 python -m ogun.cli --repo path/to/project            # interactive
+python -m ogun.cli --list-mcp --list-plugins --list-skills
+python -m ogun.cli --propose-upgrade                 # shows the diff, applies only if you answer y
 ```
 
 Each task runs Interpret -> (Research) -> Plan -> Patch -> Verify -> Debug/Modify -> Critique:

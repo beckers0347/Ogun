@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ogun.core.edits import Patcher, parse_blocks
+from ogun.core.edits import Patcher, parse_blocks, unified_diff
 from ogun.core.llm_client import ChatModel
 from ogun.core.types import Message
 from ogun.core.workspace import Workspace
@@ -221,6 +221,16 @@ class SelfEvolutionEngine:
         files = tuple(sorted(pending))
         hashes = tuple((p, _sha(originals[p]) if originals[p] is not None else "") for p in files)
         return files, hashes, tuple(problems)
+
+    def preview_diff(self, proposal: UpgradeProposal) -> str:
+        """Unified diff of what applying ``proposal`` would change. Writes nothing."""
+        blocks = parse_blocks(proposal.edit)
+        if not blocks or not all(_allowed(b.path) for b in blocks):
+            return ""
+        pending, originals, error = self.patcher.preview(blocks)
+        if error:
+            return ""
+        return "".join(unified_diff(p, originals[p] or "", pending[p]) for p in sorted(pending))
 
     def _proposal(self, target: str, rationale: str, benefit: str, edit: str, evidence: str,
                   source: str) -> UpgradeProposal:
