@@ -56,8 +56,18 @@ python -m ogun.coding.training.train_and_export
 ollama create ogun-coder -f training/data/exports/ogun-coder/Modelfile
 ```
 
-`Salesforce/xlam-function-calling-60k` is gated: accept its terms on Hugging Face and run
-`huggingface-cli login`, or it is skipped. Local fail-to-pass pairs in
+Sources (all ungated, no Hugging Face token needed):
+
+| Dataset | Use |
+|---|---|
+| nvidia/OpenCodeInstruct | SFT, rows with average_test_score >= 0.9 |
+| open-r1/codeforces | SFT, problem -> editorial (prose reasoning; ~60% of problems have one) |
+| bigcode/self-oss-instruct-sc2-exec-filter-50k | SFT, execution-filtered instructions |
+| NousResearch/hermes-function-calling-v1 (func_calling_singleturn) | SFT, tool calls |
+| glaiveai/glaive-function-calling-v2 | SFT, tool calls (refusals dropped) |
+| Vezora/Code-Preference-Pairs | DPO, working vs buggy code |
+
+Refusal-style answers are dropped during curation. Local fail-to-pass pairs in
 `training/data/dpo_pairs.jsonl` are merged into the DPO set. All data under `training/data/` is git-ignored.
 
 ## Tests

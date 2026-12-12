@@ -12,6 +12,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import re
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,8 @@ def norm_opencodeinstruct(row: Row, min_score: float) -> Row | None:
 
 
 def norm_codeforces(row: Row, min_score: float) -> Row | None:
+    # open-r1/codeforces ships problems plus a prose editorial (no reference code);
+    # about 60% of problems have one. Problem -> editorial teaches algorithmic reasoning.
     desc = _first(row, "description", "problem", "statement")
     sol = _first(row, "solution", "generation", "editorial")
     if not desc or not sol:
@@ -59,14 +62,45 @@ def norm_self_oss(row: Row, min_score: float) -> Row | None:
     return {"prompt": p, "response": r} if p and r else None
 
 
-def norm_xlam(row: Row, min_score: float) -> Row | None:
-    query, tools, answers = row.get("query"), row.get("tools"), row.get("answers")
-    if not query or not answers:
-        return None
-    tools_s = tools if isinstance(tools, str) else json.dumps(tools)
-    ans_s = answers if isinstance(answers, str) else json.dumps(answers)
-    prompt = f"Available tools (JSON):\n{tools_s}\n\nRequest: {query}\n\nRespond with the tool calls as JSON."
-    return {"prompt": prompt, "response": f"```json\n{ans_s}\n```"}
+_REFUSAL = re.compile(r"^\s*(i'?m sorry|i am sorry|sorry,|i can(?:no|')t|i am unable|i'?m unable|"
+                      r"i don'?t have (?:the )?(?:capability|ability|access))", re.IGNORECASE)
+
+
+def is_refusal(text: str) -> bool:
+    return bool(_REFUSAL.match(text or ""))
+
+
+def norm_hermes(row: Row, min_score: float) -> Row | None:
+    """NousResearch/hermes-function-calling-v1: conversations=[{from, value}], first human->gpt pair."""
+    turns = row.get("conversations") or []
+    system = next((t["value"] for t in turns if t.get("from") == "system"), "")
+    for i, t in enumerate(turns):
+        if t.get("from") == "human" and i + 1 < len(turns) and turns[i + 1].get("from") == "gpt":
+            user, reply = t.get("value", ""), turns[i + 1].get("value", "")
+            if not user or not reply or is_refusal(reply):
+                return None
+            prompt = f"{system.strip()}\n\n{user.strip()}" if system else user
+            return {"prompt": prompt, "response": reply}
+    return None
+
+
+_GLAIVE_TURN = re.compile(r"(USER|ASSISTANT|FUNCTION RESPONSE):\s*(.*?)(?=\n+(?:USER|ASSISTANT|FUNCTION RESPONSE):|\Z)",
+                          re.DOTALL)
+
+
+def norm_glaive(row: Row, min_score: float) -> Row | None:
+    """glaiveai/glaive-function-calling-v2: 'system' text + 'chat' text with USER:/ASSISTANT: turns.
+    Takes the first USER->ASSISTANT pair; refusals are dropped."""
+    system = re.sub(r"^\s*SYSTEM:\s*", "", row.get("system") or "")
+    turns = [(r, v.replace("<|endoftext|>", "").strip()) for r, v in _GLAIVE_TURN.findall(row.get("chat") or "")]
+    for i, (role, text) in enumerate(turns):
+        if role == "USER" and i + 1 < len(turns) and turns[i + 1][0] == "ASSISTANT":
+            reply = turns[i + 1][1]
+            if not text or not reply or is_refusal(reply):
+                return None
+            prompt = f"{system.strip()}\n\nRequest: {text}" if system.strip() else text
+            return {"prompt": prompt, "response": reply}
+    return None
 
 
 def norm_code_pref(row: Row, min_score: float) -> Row | None:
@@ -90,7 +124,9 @@ SOURCES: tuple[Source, ...] = (
     Source("nvidia/OpenCodeInstruct", "sft", norm_opencodeinstruct, max_rows=40_000, min_score=0.9),
     Source("open-r1/codeforces", "sft", norm_codeforces, max_rows=10_000),
     Source("bigcode/self-oss-instruct-sc2-exec-filter-50k", "sft", norm_self_oss, max_rows=20_000),
-    Source("Salesforce/xlam-function-calling-60k", "sft", norm_xlam, max_rows=15_000),  # gated: accept terms on HF
+    Source("NousResearch/hermes-function-calling-v1", "sft", norm_hermes, config="func_calling_singleturn",
+           max_rows=10_000),
+    Source("glaiveai/glaive-function-calling-v2", "sft", norm_glaive, max_rows=15_000),
     Source("Vezora/Code-Preference-Pairs", "dpo", norm_code_pref, max_rows=15_000),
 )
 

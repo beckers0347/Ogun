@@ -1,3 +1,4 @@
 # Runtime has no required third-party dependencies.
 psutil>=5.9   # optional: more accurate core/RAM detection
 pytest>=8     # tests
+ruff>=0.5     # lint gate used by the coding loop after each patch

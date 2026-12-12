@@ -80,3 +80,21 @@ def test_static_prefix_is_byte_identical():
     b = prompts.task_message("task two", {"y.py": "2"})
     assert a.startswith(prompts.TASK_INSTRUCTIONS) and b.startswith(prompts.TASK_INSTRUCTIONS)
     assert a.index("## Files") > a.index("## Task")  # file context at the tail
+
+
+def test_ruff_gate_catches_undefined_name(tmp_path):
+    import shutil
+
+    import pytest
+
+    if not shutil.which("ruff"):
+        pytest.skip("ruff not installed")
+    ws = make_ws(tmp_path)
+    llm = FakeLLM([
+        block("calc.py", "    return a - b\n", "    return a + bb\n"),   # parses, but bb is undefined
+        block("calc.py", "    return a + bb\n", "    return a + b\n"),
+    ])
+    out = CodingLoop(llm, ws, LoopConfig(use_ruff=True)).run("fix add")
+    assert out.success and out.attempts == 2
+    repair = llm.calls[1][0][1].content
+    assert "ruff:" in repair and "F821" in repair

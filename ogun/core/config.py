@@ -35,7 +35,7 @@ class OgunConfig:
     extra_options: dict[str, object] = field(default_factory=dict)
 
     @classmethod
-    def from_env(cls) -> "OgunConfig":
+    def from_env(cls) -> OgunConfig:
         ctx = os.environ.get("OGUN_NUM_CTX")
         return cls(
             backend=_env("OGUN_BACKEND", "ollama"),

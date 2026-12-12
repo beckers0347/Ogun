@@ -43,6 +43,14 @@ def python_blocks_valid(text: str) -> bool:
     return True
 
 
+_REFUSAL = re.compile(r"^\s*(i'?m sorry|i am sorry|i can(?:no|')t|i am unable|i'?m unable|as an ai)", re.IGNORECASE)
+
+
+def is_refusal(text: str) -> bool:
+    """Ogun never refuses coding work, so refusal-style answers are not training targets."""
+    return bool(_REFUSAL.match(text or ""))
+
+
 def code_ok(text: str) -> bool:
     return bool(text and text.strip()) and fences_closed(text) and python_blocks_valid(text)
 
@@ -71,7 +79,7 @@ def curate_sft(rows: Iterable[dict], max_tokens: int = MAX_TOKENS,
     for row in rows:
         stats["in"] += 1
         p, r = str(row.get("prompt") or ""), str(row.get("response") or "")
-        if not p.strip() or not code_ok(r):
+        if not p.strip() or not code_ok(r) or is_refusal(r):
             stats["bad_code"] += 1
             continue
         if sys_tokens + count(p) + count(r) > max_tokens:

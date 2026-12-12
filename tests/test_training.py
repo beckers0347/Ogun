@@ -51,14 +51,39 @@ def test_ingest_streams_with_mock_loader(tmp_path):
 
     counts = ingest.ingest(tmp_path, limit=5, loader=loader)
     assert counts["nvidia/OpenCodeInstruct"] == 5 and counts["Vezora/Code-Preference-Pairs"] == 1
-    assert counts["Salesforce/xlam-function-calling-60k"] == 0
+    assert counts["NousResearch/hermes-function-calling-v1"] == 0  # loader error -> skipped, run continues
+    assert not any("xlam" in s.name for s in ingest.SOURCES)
     rows = [json.loads(x) for x in (tmp_path / "raw_sft_nvidia__OpenCodeInstruct.jsonl").read_text(encoding="utf-8").splitlines()]
     assert all(int(r["prompt"][1:]) % 2 == 1 for r in rows)  # low scores filtered
 
 
-def test_xlam_normalizer():
-    rec = ingest.norm_xlam({"query": "weather?", "tools": [{"name": "w"}], "answers": '[{"name": "w"}]'}, 0)
-    assert "weather?" in rec["prompt"] and rec["response"].startswith("```json")
+def test_hermes_normalizer():
+    row = {"conversations": [
+        {"from": "system", "value": "You are a function calling AI model.\n<tools>[{\"name\": \"w\"}]</tools>"},
+        {"from": "human", "value": "weather in Paris?"},
+        {"from": "gpt", "value": "<tool_call>\n{\"name\": \"w\", \"arguments\": {\"city\": \"Paris\"}}\n</tool_call>"},
+    ]}
+    rec = ingest.norm_hermes(row, 0)
+    assert "<tools>" in rec["prompt"] and "weather in Paris?" in rec["prompt"]
+    assert rec["response"].startswith("<tool_call>")
+    row["conversations"][2]["value"] = "I'm sorry, I can't do that."
+    assert ingest.norm_hermes(row, 0) is None
+
+
+def test_glaive_normalizer():
+    row = {"system": "SYSTEM: You are a helpful assistant with access to functions: {\"name\": \"news\"}",
+           "chat": "USER: Latest news?\n\n\nASSISTANT: <functioncall> {\"name\": \"news\"} <|endoftext|>\n\n\n"
+                   "FUNCTION RESPONSE: {\"h\": []}\n\n\nASSISTANT: Nothing new. <|endoftext|>\n"}
+    rec = ingest.norm_glaive(row, 0)
+    assert rec["prompt"].startswith("You are a helpful assistant") and "Request: Latest news?" in rec["prompt"]
+    assert rec["response"] == '<functioncall> {"name": "news"}'
+    row["chat"] = "USER: Book a flight\n\n\nASSISTANT: I'm sorry, but I don't have the capability to book flights."
+    assert ingest.norm_glaive(row, 0) is None
+
+
+def test_curate_drops_refusals():
+    out, stats = curate.curate_sft([{"prompt": "x", "response": "I'm sorry, but I can't help with that."}])
+    assert out == [] and stats["bad_code"] == 1
 
 
 def test_modelfile():
