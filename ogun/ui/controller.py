@@ -11,12 +11,14 @@ from enum import Enum
 from typing import Any
 
 from ogun.coding.events import LoopEvent, Step
+from ogun.coding.extensions_bridge import OGUN_ROOT, ExtensionBridge
 from ogun.coding.loop import CodingLoop, LoopConfig
 from ogun.core import hardware
 from ogun.core.config import OgunConfig
 from ogun.core.llm_client import LLMClient, LLMError
 from ogun.core.types import CodingOutcome, HardwareProfile
 from ogun.core.workspace import Workspace
+from ogun.reasoning.evaluator import default_n
 
 
 class State(str, Enum):
@@ -39,6 +41,7 @@ class RunRequest:
     test_command: str | None = None
     files: list[str] = field(default_factory=list)
     max_attempts: int = 3
+    scope: str = "auto"  # "auto" | "single" | "milestones"
 
 
 LoopFactory = Callable[[RunRequest, Callable[[LoopEvent], None], threading.Event], CodingLoop]
@@ -46,10 +49,13 @@ LoopFactory = Callable[[RunRequest, Callable[[LoopEvent], None], threading.Event
 
 def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], cancel: threading.Event) -> CodingLoop:
     cfg = OgunConfig.from_env()
-    client = LLMClient(cfg, hardware.probe(), model=req.model or None)
-    return CodingLoop(client, Workspace(req.repo),
-                      LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None),
-                      on_event=sink, cancel=cancel)
+    profile = hardware.probe()
+    client = LLMClient(cfg, profile, model=req.model or None)
+    ws = Workspace(req.repo)
+    return CodingLoop(client, ws,
+                      LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None,
+                                 num_ctx=profile.num_ctx, candidates=default_n(profile), mode=req.scope),
+                      on_event=sink, cancel=cancel, extensions=ExtensionBridge.from_root(OGUN_ROOT, ws))
 
 
 def tier_badge(profile: HardwareProfile) -> str:
@@ -62,10 +68,12 @@ def format_event(ev: LoopEvent) -> tuple[str, str, str]:
     if ev.step is Step.TOKEN:
         return "transcript", ev.data.get("text", ""), "model"
     tag = "ok" if ev.ok is True else "fail" if ev.ok is False else "info"
-    if ev.step in (Step.PLAN, Step.REPAIR):
+    if ev.step in (Step.PATCHING, Step.REPAIRING, Step.PLANNING, Step.INTERPRETING, Step.RESEARCHING):
         tag = "step"
+    if ev.step is Step.MILESTONE_START:
+        return "inspector", f"\n=== {ev.message} ===\n", "step"
     prefix = f"[{ev.attempt}] " if ev.attempt else "    "
-    return "inspector", f"{prefix}{ev.step.value:<13} {ev.message}\n", tag
+    return "inspector", f"{prefix}{ev.step.value:<15} {ev.message}\n", tag
 
 
 class Controller:
@@ -109,14 +117,27 @@ class Controller:
 
     # --------------------------------------------------------------- worker
     def _run(self, req: RunRequest, cancel: threading.Event) -> None:
+        loop: CodingLoop | None = None
         try:
             loop = self.loop_factory(req, lambda ev: self.queue.put(UiMessage("event", ev)), cancel)
             outcome = loop.run(req.task, req.files)
+            self.shutdown_extensions(loop)
             self.queue.put(UiMessage("done", outcome))
         except LLMError as exc:
             self.queue.put(UiMessage("error", f"{exc}\nIs Ollama running? Start it with:  ollama serve"))
         except Exception as exc:  # noqa: BLE001 - report anything to the UI instead of dying silently
             self.queue.put(UiMessage("error", f"{type(exc).__name__}: {exc}"))
+        finally:
+            self.shutdown_extensions(loop)
+
+    @staticmethod
+    def shutdown_extensions(loop: CodingLoop | None) -> None:
+        ext = getattr(loop, "ext", None)
+        if ext is not None:
+            try:
+                ext.shutdown()  # stop MCP servers the task started
+            except Exception:  # noqa: BLE001, S110 - cleanup must never hide the result
+                pass
 
     # ------------------------------------------------------------ UI thread
     def drain(self, max_items: int = 500) -> list[UiMessage]:

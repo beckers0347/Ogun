@@ -77,8 +77,8 @@ def test_run_streams_events_then_done(tmp_path):
     assert not ctl.start(RunRequest("second task", str(repo)))  # one task at a time
     msgs = wait_done(ctl)
     steps = [m.payload.step for m in msgs if m.kind == "event"]
-    assert steps[:4] == [Step.SCAN, Step.PLAN, Step.RESPONSE, Step.PATCH]
-    assert Step.SYNTAX in steps and steps[-2:] == [Step.VERIFIED, Step.DONE]
+    assert steps[:6] == [Step.INTERPRETING, Step.SCAN, Step.PLANNING, Step.PATCHING, Step.RESPONSE, Step.PATCH]
+    assert Step.SYNTAX in steps and steps[-3:] == [Step.VERIFIED, Step.CRITIQUING, Step.COMPLETED]
     assert msgs[-1].kind == "done" and msgs[-1].payload.success
     assert ctl.state is State.IDLE and ctl.last_outcome.files_changed == ["calc.py"]
 
@@ -138,7 +138,7 @@ def test_tier_badge_and_event_formatting():
     assert format_event(LoopEvent(Step.TOKEN, "x", data={"text": "abc"})) == ("transcript", "abc", "model")
     pane, text, tag = format_event(LoopEvent(Step.LINT, "ruff FAILED", 2, False))
     assert pane == "inspector" and text.startswith("[2] lint") and tag == "fail"
-    assert format_event(LoopEvent(Step.REPAIR, "repair turn 2/3", 2))[2] == "step"
+    assert format_event(LoopEvent(Step.REPAIRING, "repair turn 2/3", 2))[2] == "step"
 
 
 def test_controller_does_not_import_tkinter():
@@ -209,7 +209,7 @@ def test_app_renders_messages_with_fake_widgets():
                                     "preferred": "qwen2.5-coder:14b", "error": ""}))
     assert app.badge.get().startswith("Tier 3") and app.model.get() == "qwen2.5-coder:14b"
 
-    app.handle(UiMessage("event", LoopEvent(Step.PLAN, "attempt 1/3", 1)))
+    app.handle(UiMessage("event", LoopEvent(Step.PATCHING, "attempt 1/3", 1)))
     app.handle(UiMessage("event", LoopEvent(Step.RESPONSE, "1 block", 1, data={"text": "plan + edits"})))
     diff = "--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n"
     app.handle(UiMessage("event", LoopEvent(Step.PATCH, "patched x.py", 1, True, data={"diffs": {"x.py": diff}})))

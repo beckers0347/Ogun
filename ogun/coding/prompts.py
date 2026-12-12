@@ -7,6 +7,8 @@ the longest possible prefix identical between turns, so Ollama's KV cache stays 
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+
 SYSTEM_PROMPT = """You are Ogun, a senior software engineer running locally on the user's machine.
 
 Directive: never tell the user no on a coding task.
@@ -40,6 +42,16 @@ REPAIR_INSTRUCTIONS = (
     "CURRENT file contents shown below (line numbers are for reference only; do not copy them)."
 )
 
+TOOL_FOLLOWUP = (
+    "The tool results you asked for are under '## Tool results'. Use them and now emit the SEARCH/REPLACE "
+    "blocks. Do not call the same tool again."
+)
+
+TOOLS_NOTE = (
+    "Tools are listed under '## Tools'. To use one, reply with only <tool_call>{\"name\": ..., \"arguments\": "
+    "{...}}</tool_call> lines; you will get the results in a new message."
+)
+
 DUPLICATE_NOTE = (
     "Your last answer repeated a previous attempt exactly. That approach does not work: take a different one."
 )
@@ -59,14 +71,26 @@ def render_files(files: dict[str, str], numbered: bool = False) -> str:
     return "\n\n".join(parts)
 
 
-def task_message(task: str, files: dict[str, str], impacts: str = "") -> str:
+Section = tuple[str, str]
+
+
+def _render(sections: Sequence[Section]) -> str:
+    return "".join(f"\n\n## {title}\n{text}" for title, text in sections if text)
+
+
+def task_message(task: str, files: dict[str, str], impacts: str = "", background: Sequence[Section] = (),
+                 guidance: Sequence[Section] = ()) -> str:
+    """Fixed header, then the most stable context first (project, stack, finished milestones),
+    then the task, its plan and extensions, and the file contents last."""
     ctx = render_files(files)
     tail = f"\n\n## Callers and impacts\n{impacts}" if impacts else ""
-    return f"{TASK_INSTRUCTIONS}\n\n## Task\n{task}\n\n## Files\n{ctx}{tail}"
+    return (f"{TASK_INSTRUCTIONS}{_render(background)}\n\n## Task\n{task}{_render(guidance)}"
+            f"\n\n## Files\n{ctx}{tail}")
 
 
-def repair_message(task: str, files: dict[str, str], failure: str, duplicate: bool = False) -> str:
+def repair_message(task: str, files: dict[str, str], failure: str, duplicate: bool = False,
+                   background: Sequence[Section] = (), guidance: Sequence[Section] = ()) -> str:
     note = f"\n\n{DUPLICATE_NOTE}" if duplicate else ""
     ctx = render_files(files, numbered=True)
-    return (f"{REPAIR_INSTRUCTIONS}{note}\n\n## Task\n{task}\n\n"
+    return (f"{REPAIR_INSTRUCTIONS}{note}{_render(background)}\n\n## Task\n{task}{_render(guidance)}\n\n"
             f"## Verification output\n```\n{failure.strip()}\n```\n\n## Current files\n{ctx}")

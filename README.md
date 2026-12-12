@@ -9,7 +9,8 @@ A local, coding-only assistant on the Qwen coder model family. It runs on anythi
 ogun/
   core/       model tiering, hardware probe, LLM transport, workspace primitives, shared types,
               MCP client, plugin and skill registries, layer boundary check
-  coding/     coding engine (imports only ogun.core)
+  reasoning/  goal interpreter, researcher, planner, evaluator, critic, self-evolution (imports core)
+  coding/     repo map, extension bridge, milestone coding loop (imports core and reasoning)
     training/ dataset ingest -> curation -> QLoRA SFT + DPO -> GGUF + Modelfile
   ui/         desktop app (tkinter); controller.py holds the testable, tkinter-free logic
   cli.py      entry point (a future ogun/chat package plugs in as another --mode)
@@ -88,10 +89,38 @@ python -m ogun.cli --repo path/to/project "make parse_args accept --verbose" --t
 python -m ogun.cli --repo path/to/project            # interactive
 ```
 
-Each task runs Read -> Plan -> Patch -> Verify. Edits are exact SEARCH/REPLACE blocks applied
-all-or-nothing. Verification is `ast.parse`, then `ruff` (if installed), then your test command.
-A failure starts a fresh two-message repair turn with line-numbered code and the exact error, at
-temperature 0.2 -> 0.3 -> 0.45. If every attempt fails, all changes are rolled back (`--keep-failed` to keep them).
+Each task runs Interpret -> (Research) -> Plan -> Patch -> Verify -> Debug/Modify -> Critique:
+
+- **Quick edits** (`--scope single`, or what `auto` picks for small tasks): plan, ask for exact
+  SEARCH/REPLACE edits (applied all-or-nothing), verify with `ast.parse` + `compile`, `ruff` (if
+  installed) and your test command. A failure starts a fresh two-message repair turn with
+  line-numbered code and the exact error, at temperature 0.2 -> 0.3 -> 0.45. A passing change
+  must also get past the diff critic (no `# TODO` stubs, empty functions or unrequested
+  deletions). If every attempt fails, the changes are rolled back (`--keep-failed` keeps them).
+- **Whole programs** (`--scope milestones`, or what `auto` picks for "build me a program that
+  can A, B and C"): the interpreter splits the request into small milestones, the researcher
+  picks the stack once, and each milestone is planned, written, tested (the test files it
+  creates run with pytest), repaired and reviewed before the next starts. Later milestones see
+  short summaries of earlier ones plus a ranked repo map, never the earlier transcripts. A final
+  integration run executes every test the build created. If a milestone fails, it is rolled
+  back and the verified ones are kept.
+- **Best-of-N**: tier 3 machines try 2 candidates per attempt and keep the best-scoring one
+  (`--candidates N` overrides).
+- **Prompt size**: every prompt is fitted to the model's context window (`num_ctx` from the
+  hardware tier). File contents, tool output and summaries are cut head-and-tail with a marker.
+- **Extensions**: skills apply on `/skill name` or when their triggers match; plugin and MCP
+  tools are offered only when the plan selects them (or the task names `plugin:x` / `mcp:y`).
+  The model calls them with `<tool_call>{...}</tool_call>`; results come back truncated in a
+  fresh turn. `--no-extensions` turns this off.
+
+### Repo map
+
+`ogun/coding/repo_map.py` indexes Python (with `ast`) and C/C++, TypeScript/JavaScript, Rust,
+C# and Lua. With `pip install tree-sitter-language-pack` and `python -m ogun.cli --fetch-grammars`
+(a one-time download) those languages are parsed with tree-sitter; otherwise a regex extractor
+is used, and any parse error falls back per file. Indexing never downloads anything. Files and
+symbols are ranked by how many other files reference them, boosted by names in the task, and
+shown to the model as signature outlines within a token budget (`build_ranked_context`).
 
 Environment overrides: `OGUN_MODEL`, `OGUN_NUM_CTX`, `OGUN_BACKEND=openai`, `OGUN_OLLAMA_URL`, `OGUN_OPENAI_URL`.
 

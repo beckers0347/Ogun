@@ -130,7 +130,7 @@ def test_new_file_ruff_failure_repairs_then_rollback_removes_it(tmp_path):
     assert not out.success
     lint = [e for e in events if e.step.value == "lint"]
     assert len(lint) == 3 and all(e.ok is False for e in lint) and "F821" in lint[0].data["output"]
-    assert [e.attempt for e in events if e.step.value == "repair"] == [2, 3]
+    assert [e.attempt for e in events if e.step.value == "repairing"] == [2, 3]
     assert not (tmp_path / "pkg").exists()  # new file and its new folder removed on rollback
 
 

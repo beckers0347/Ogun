@@ -289,7 +289,7 @@ class OgunApp:
             self.status.set("Error — see the inspector")
 
     def _on_event(self, ev: LoopEvent) -> None:
-        if ev.step is Step.PLAN:
+        if ev.step is Step.PATCHING:
             self._streamed = False
             self._reply_start = self.transcript.index("end-1c")
         if ev.step is Step.TOKEN:
@@ -314,12 +314,14 @@ class OgunApp:
         self._set_running(False)
         secs = time.monotonic() - self._started
         if out.cancelled:
-            self.status.set(f"Stopped after {secs:.0f}s; changes rolled back")
+            kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
+            self.status.set(f"Stopped after {secs:.0f}s; unfinished changes rolled back{kept}")
         elif out.success:
             files = ", ".join(out.files_changed) or "no files"
             self.status.set(f"Verified in {out.attempts} attempt(s), {secs:.0f}s • {files}")
         else:
-            self.status.set(f"Failed after {out.attempts} attempt(s), {secs:.0f}s; changes rolled back")
+            kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
+            self.status.set(f"Failed after {out.attempts} attempt(s), {secs:.0f}s; unfinished changes rolled back{kept}")
 
 
 def main(argv: list[str] | None = None) -> int:

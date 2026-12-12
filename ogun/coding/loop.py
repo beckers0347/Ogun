@@ -1,8 +1,20 @@
-"""Deterministic Read -> Plan -> Patch -> Verify engine with fresh-context repair.
+"""Interpret -> Research -> Plan -> Patch -> Verify -> Debug/Modify -> Critique.
 
-Progress is reported as structured ``LoopEvent`` objects through ``on_event`` so
-any front end can render it. A ``threading.Event`` passed as ``cancel`` stops the
-run between steps (and between streamed tokens when the model supports streaming).
+One engine for quick edits and whole programs:
+
+* Single-step task: plan, ask for SEARCH/REPLACE edits (Best-of-N candidates on
+  strong machines), verify (syntax + compile, ruff, tests), repair in a fresh
+  2-message turn with escalating temperature, then the DiffCritic gate.
+* Multi-milestone task: the interpreter splits it into small sequential
+  milestones, the researcher locks in the stack once, and each milestone runs the
+  same stage with a compact context: finished-milestone summaries plus a ranked
+  repo map, never earlier transcripts. A milestone must pass its own tests and the
+  critic before the next one starts. A final integration check runs all tests the
+  run created and gets its own repair stage if needed.
+
+Progress goes out as ``LoopEvent`` objects through ``on_event``. A
+``threading.Event`` passed as ``cancel`` stops the run between steps and between
+streamed tokens; the stage in progress is rolled back, verified milestones stay.
 """
 
 from __future__ import annotations
@@ -17,18 +29,29 @@ import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 
-from ogun.core.edits import Patcher, parse_blocks
+from ogun.core.edits import Patcher, parse_blocks, unified_diff
 from ogun.core.llm_client import ChatModel
-from ogun.core.types import CodingOutcome, Message
+from ogun.core.types import CodingOutcome, Message, PatchResult
 from ogun.core.workspace import Workspace
+from ogun.reasoning.critic import DiffCritic
+from ogun.reasoning.evaluator import Candidate, CandidateEvaluator
+from ogun.reasoning.interpreter import GoalInterpreter, classify
+from ogun.reasoning.planner import ExecutionPlanner
+from ogun.reasoning.researcher import TechnicalResearcher
+from ogun.reasoning.schema import Critique, ExecutionPlan, Milestone, ProjectSpecification, ResearchBrief
 
 from . import prompts
+from .context import ContextBudget, Section, fit_files, fit_sections
 from .events import Cancelled, EventSink, LoopEvent, Step
+from .extensions_bridge import ExtensionBridge, parse_tool_calls, truncate
 from .repo_map import RepoMap
 
 TEMPERATURES: tuple[float, ...] = (0.2, 0.3, 0.45)
+CANDIDATE_TEMP_STEP = 0.15
 _IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _PATHLIKE = re.compile(r"[\w./\\-]+\.\w{1,6}")
+_EXT_REF = re.compile(r"\b(plugin|mcp):([A-Za-z0-9_.-]+)")
+_PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|errors?)\b")
 RUFF_GATE = "E9,F63,F7,F82"
 
 
@@ -39,11 +62,33 @@ def split_command(cmd: str) -> list[str]:
     return [a[1:-1] if len(a) >= 2 and a[0] == a[-1] == '"' else a for a in shlex.split(cmd, posix=False)]
 
 
+def is_test_file(rel: str) -> bool:
+    name = rel.rsplit("/", 1)[-1]
+    return rel.endswith(".py") and (name.startswith("test_") or name.endswith("_test.py"))
+
+
+def pytest_counts(output: str) -> tuple[int | None, int | None]:
+    """(passed, total) from a pytest summary line, or (None, None)."""
+    counts: dict[str, int] = {}
+    for n, kind in _PYTEST_COUNTS.findall(output):
+        counts["error" if kind.startswith("error") else kind] = int(n)
+    if not counts:
+        return None, None
+    passed = counts.get("passed", 0)
+    return passed, passed + counts.get("failed", 0) + counts.get("error", 0)
+
+
+# ======================================================================= types
 @dataclass
 class VerifyReport:
     ok: bool
     output: str
     failing_files: list[str] = field(default_factory=list)
+    syntax_ok: bool = True
+    lint_ok: bool | None = None
+    tests_ok: bool | None = None
+    tests_passed: int | None = None
+    tests_total: int | None = None
 
 
 @dataclass
@@ -55,13 +100,94 @@ class LoopConfig:
     rollback_on_failure: bool = True
     max_context_files: int = 6
     max_file_chars: int = 24_000
-    stream: bool = True  # use llm.stream() when available (enables mid-reply stop)
+    stream: bool = True             # use llm.stream() when available (enables mid-reply stop)
+    num_ctx: int = 8192             # model context window: sizes every prompt
+    candidates: int = 1             # Best-of-N per attempt (ogun.reasoning.evaluator.default_n)
+    mode: str = "auto"              # "auto" | "single" | "milestones"
+    plan_with_model: str = "milestones"  # "never" | "milestones" | "always"
+    critic_gate: bool = True        # block TODO stubs, empty functions, unrequested deletions
+    critic_with_model: bool = False  # extra model review (advisory warnings only)
+    auto_tests: bool = True         # milestones: run the test files they create
+    max_tool_rounds: int = 2
+    repo_map_tokens: int = 500
 
 
+@dataclass
+class Trial:
+    """One candidate answer and everything learned from trying it."""
+
+    id: int
+    response: str
+    patch: PatchResult | None = None
+    report: VerifyReport | None = None
+    critique: Critique | None = None
+    diff: str = ""
+    failure: str = ""
+    duplicate: bool = False
+
+    @property
+    def ok(self) -> bool:
+        return bool(self.report and self.report.ok and (self.critique is None or self.critique.approved))
+
+    def candidate(self) -> Candidate:
+        r = self.report
+        if r is None:
+            return Candidate(self.id, [], False, critique=self.critique)
+        return Candidate(self.id, list(self.patch.files if self.patch else []), r.syntax_ok, r.lint_ok,
+                         r.tests_passed, r.tests_total, r.tests_ok, self.diff, self.critique)
+
+
+@dataclass
+class StageResult:
+    success: bool
+    attempts: int
+    files: list[str]
+    failure: str = ""
+    response: str = ""
+
+
+@dataclass
+class MilestoneResult:
+    id: int
+    title: str
+    success: bool
+    attempts: int
+    files: list[str]
+    summary: str = ""
+
+
+@dataclass
+class RunReport:
+    complexity: str = "single_step"
+    spec: ProjectSpecification | None = None
+    brief: ResearchBrief | None = None
+    plans: list[ExecutionPlan] = field(default_factory=list)
+    milestones: list[MilestoneResult] = field(default_factory=list)
+    skills: list[str] = field(default_factory=list)
+    tools_called: list[str] = field(default_factory=list)
+
+
+@dataclass
+class _Stage:
+    """Inputs of one Patch -> Verify -> Repair -> Critique stage."""
+
+    task: str
+    context: dict[str, str]
+    impacts: str = ""
+    plan: ExecutionPlan | None = None
+    background: list[Section] = field(default_factory=list)
+    guidance: list[Section] = field(default_factory=list)
+    tools: set[str] = field(default_factory=set)
+    test_files: Callable[[list[str]], list[str]] | None = None
+    initial_failure: str = ""
+    label: str = ""
+
+
+# ======================================================================== loop
 class CodingLoop:
     def __init__(self, llm: ChatModel, workspace: Workspace, config: LoopConfig | None = None,
                  log: Callable[[str], None] | None = None, on_event: EventSink | None = None,
-                 cancel: threading.Event | None = None):
+                 cancel: threading.Event | None = None, extensions: ExtensionBridge | None = None):
         self.llm = llm
         self.ws = workspace
         self.cfg = config or LoopConfig()
@@ -70,6 +196,11 @@ class CodingLoop:
         self.log = log or (lambda _msg: None)
         self.on_event = on_event
         self.cancel = cancel or threading.Event()
+        self.ext = extensions
+        self.critic = DiffCritic(llm if self.cfg.critic_with_model else None)
+        self.evaluator = CandidateEvaluator(self.cfg.candidates)
+        self.budget = ContextBudget(self.cfg.num_ctx)
+        self.report = RunReport()
 
     # ---------------------------------------------------------------- events
     def _emit(self, step: Step, message: str, attempt: int = 0, ok: bool | None = None, **data) -> None:
@@ -84,7 +215,7 @@ class CodingLoop:
 
     def _safe_exists(self, rel: str) -> bool:
         try:
-            return self.ws.exists(rel)
+            return self.ws.exists(rel) and self.ws.resolve(rel).is_file()
         except ValueError:
             return False
 
@@ -95,7 +226,7 @@ class CodingLoop:
         for token in _PATHLIKE.findall(task):
             rel = token.replace("\\", "/").rstrip(".")
             rel = rel[2:] if rel.startswith("./") else rel
-            if rel not in chosen and self._safe_exists(rel) and self.ws.resolve(rel).is_file():
+            if rel not in chosen and self._safe_exists(rel):
                 chosen.append(rel)
         impact_lines: list[str] = []
         for ident in dict.fromkeys(_IDENT.findall(task)):
@@ -112,9 +243,17 @@ class CodingLoop:
         texts = {rel: self.ws.read(rel)[: self.cfg.max_file_chars] for rel in chosen[: self.cfg.max_context_files]}
         return texts, "\n".join(impact_lines)
 
+    def _add_files(self, context: dict[str, str], paths: Sequence[str]) -> None:
+        for rel in paths:
+            if len(context) >= self.cfg.max_context_files:
+                return
+            if rel not in context and self._safe_exists(rel):
+                context[rel] = self.ws.read(rel)[: self.cfg.max_file_chars]
+
     # ---------------------------------------------------------------- verify
-    def verify(self, changed: Sequence[str], attempt: int = 0) -> VerifyReport:
+    def verify(self, changed: Sequence[str], attempt: int = 0, test_files: Sequence[str] = ()) -> VerifyReport:
         py_files = [f for f in changed if f.endswith(".py") and self._safe_exists(f)]
+        self._emit(Step.VERIFYING, f"verifying {len(changed)} file(s)", attempt, None, files=list(changed))
 
         failures: list[str] = []
         failing: list[str] = []
@@ -132,29 +271,45 @@ class CodingLoop:
             self._emit(Step.SYNTAX, f"syntax {'ok' if not failures else 'FAILED'}: {', '.join(py_files)}",
                        attempt, not failures, files=py_files)
         if failures:
-            return VerifyReport(False, "\n".join(failures), failing)
+            return VerifyReport(False, "\n".join(failures), failing, syntax_ok=False)
 
+        lint_ok: bool | None = None
         if self.cfg.use_ruff and py_files:
             if shutil.which("ruff"):
                 self._check_cancel()
                 res = self.ws.run(["ruff", "check", "--no-cache", "--select", RUFF_GATE,
                                    "--output-format", "concise", *py_files])
+                lint_ok = res.ok
                 self._emit(Step.LINT, "ruff ok" if res.ok else "ruff FAILED", attempt, res.ok, output=res.output)
                 if not res.ok:
-                    return VerifyReport(False, "ruff:\n" + res.output, self._files_in(res.output, py_files))
+                    return VerifyReport(False, "ruff:\n" + res.output, self._files_in(res.output, py_files),
+                                        lint_ok=False)
             else:
                 self._emit(Step.LINT, "ruff not installed: lint skipped", attempt, None)
 
-        if self.cfg.test_command:
+        command, args = self._test_command(test_files)
+        if args:
             self._check_cancel()
-            self._emit(Step.TEST, f"running: {self.cfg.test_command}", attempt, None)
-            res = self.ws.run(split_command(self.cfg.test_command), timeout=self.cfg.test_timeout)
+            self._emit(Step.TEST, f"running: {command}", attempt, None)
+            res = self.ws.run(args, timeout=self.cfg.test_timeout)
+            passed, total = pytest_counts(res.output)
             self._emit(Step.TEST, f"tests {'passed' if res.ok else 'FAILED'} in {res.duration_s:.1f}s",
-                       attempt, res.ok, output=res.output)
+                       attempt, res.ok, output=res.output, passed=passed, total=total)
             if not res.ok:
-                return VerifyReport(False, f"$ {self.cfg.test_command}\n{res.output}",
-                                    self._files_in(res.output, list(changed)))
-        return VerifyReport(True, "all checks passed")
+                return VerifyReport(False, f"$ {command}\n{res.output}", self._files_in(res.output, list(changed)),
+                                    lint_ok=lint_ok, tests_ok=False, tests_passed=passed, tests_total=total)
+            return VerifyReport(True, "all checks passed", lint_ok=lint_ok, tests_ok=True, tests_passed=passed,
+                                tests_total=total)
+        return VerifyReport(True, "all checks passed", lint_ok=lint_ok)
+
+    def _test_command(self, test_files: Sequence[str]) -> tuple[str, list[str]]:
+        if self.cfg.test_command:
+            return self.cfg.test_command, split_command(self.cfg.test_command)
+        tests = [t for t in dict.fromkeys(test_files) if self._safe_exists(t)]
+        if tests and self.cfg.auto_tests:
+            return (f"python -m pytest -q {' '.join(tests)}",
+                    [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", *tests])
+        return "", []
 
     def _files_in(self, output: str, fallback: list[str]) -> list[str]:
         found: list[str] = []
@@ -179,95 +334,435 @@ class CodingLoop:
             self._emit(Step.TOKEN, chunk, attempt, text=chunk)
         return "".join(parts)
 
-    # ------------------------------------------------------------------- run
-    def run(self, task: str, files: Sequence[str] = ()) -> CodingOutcome:
-        touched: list[str] = []
+    def _ask_with_tools(self, messages: list[Message], temperature: float, attempt: int, tools: set[str]) -> str:
+        """Ask for edits; if the model asks for tools instead, run them and ask again in a
+        fresh 2-message turn with the (truncated) results at the tail."""
+        reply = self._ask(messages, temperature, attempt)
+        rounds = 0
+        while (self.ext is not None and tools and rounds < self.cfg.max_tool_rounds
+               and parse_tool_calls(reply) and not parse_blocks(reply)):
+            self._emit(Step.RESPONSE, "model asked for tool results", attempt, text=reply, blocks=0)
+            outcomes = self.ext.run_calls(reply, allowed=tools)
+            for o in outcomes:
+                self.report.tools_called.append(o.name)
+                note = " (output truncated)" if o.truncated else ""
+                self._emit(Step.TOOL, f"{o.name}: {'ok' if o.ok else 'error'}{note}", attempt, o.ok,
+                           name=o.name, truncated=o.truncated, output=o.text)
+            rounds += 1
+            self._check_cancel()
+            results, _ = truncate(self.ext.results_block(outcomes), max(2000, int(self.budget.chars * 0.15)))
+            messages = [messages[0], Message("user", f"{messages[1].content}\n\n## Tool results\n{results}"
+                                                     f"\n\n{prompts.TOOL_FOLLOWUP}")]
+            reply = self._ask(messages, temperature, attempt)
+        return reply
+
+    # ---------------------------------------------------------------- prompts
+    def _messages(self, stage: _Stage, files: dict[str, str], failure: str = "", duplicate: bool = False,
+                  repair: bool = False) -> list[Message]:
+        budget = self.budget.chars
+        background, used_bg = fit_sections(stage.background, budget)
+        guidance, used_g = fit_sections(stage.guidance, budget)
+        impacts = truncate(stage.impacts, max(400, int(budget * 0.05)))[0] if stage.impacts else ""
+        failure_text = truncate(failure, max(1500, int(budget * 0.2)))[0] if failure else ""
+        left = budget - used_bg - used_g - len(stage.task) - len(impacts) - len(failure_text) - 400
+        fitted = fit_files(files, max(left, 0))
+        if repair:
+            user = prompts.repair_message(stage.task, fitted, failure_text, duplicate, background, guidance)
+        else:
+            user = prompts.task_message(stage.task, fitted, impacts, background, guidance)
+        return [Message("system", prompts.SYSTEM_PROMPT), Message("user", user)]
+
+    # ----------------------------------------------------------------- stage
+    def _stage_diff(self, snapshot: dict[str, str | None]) -> str:
+        parts = []
+        for rel, before in snapshot.items():
+            after = self.ws.read(rel) if self._safe_exists(rel) else ""
+            if (before or "") != after:
+                parts.append(unified_diff(rel, before or "", after))
+        return "".join(parts)
+
+    def _trial(self, cid: int, reply: str, stage: _Stage, snapshot: dict[str, str | None], seen: set[str],
+               attempt: int, keep: bool, spec: ProjectSpecification | None) -> Trial:
+        blocks = parse_blocks(reply)
+        self._emit(Step.RESPONSE, f"model replied with {len(blocks)} edit block(s)", attempt,
+                   text=reply, blocks=len(blocks), candidate=cid)
+        trial = Trial(cid, reply)
+        digest = hashlib.sha256("\n".join(f"{b.path}\0{b.search}\0{b.replace}" for b in blocks).encode()).hexdigest()
+        if digest in seen:
+            trial.duplicate = True
+            trial.failure = "Duplicate of an earlier attempt: no new change was produced."
+            self._emit(Step.PATCH_FAILED, "duplicate of an earlier attempt", attempt, False, candidate=cid)
+            return trial
+        seen.add(digest)
+
+        paths: list[str] = []
+        for b in blocks:
+            try:
+                self.ws.resolve(b.path)
+            except ValueError:  # outside the workspace: the patcher reports it
+                continue
+            paths.append(b.path)
+            if b.path not in snapshot:
+                snapshot.update(self.patcher.snapshot([b.path]))
+        before = self.patcher.snapshot(list(dict.fromkeys(paths)))
+        patch = self.patcher.apply_text(reply)
+        trial.patch = patch
+        if not patch.ok:
+            trial.failure = f"Patch could not be applied:\n{patch.error}"
+            first = patch.error.splitlines()[0] if patch.error else "no edit blocks"
+            self._emit(Step.PATCH_FAILED, first, attempt, False, error=patch.error, candidate=cid)
+            for b in blocks:
+                if b.path not in stage.context and self._safe_exists(b.path):
+                    stage.context[b.path] = self.ws.read(b.path)
+            return trial
+
+        created = f" (new: {', '.join(patch.created)})" if patch.created else ""
+        self._emit(Step.PATCH, f"patched {', '.join(patch.files)}{created}", attempt, True,
+                   files=patch.files, created=patch.created, diffs=patch.diffs, candidate=cid)
+        try:
+            changed = [p for p in snapshot if self._safe_exists(p)]
+            tests = stage.test_files(changed) if stage.test_files else []
+            report = self.verify(patch.files, attempt, tests)
+            trial.report = report
+            if not report.ok:
+                trial.failure = report.output
+                self._emit(Step.VERIFY_FAILED, report.output.splitlines()[0] if report.output else "verify failed",
+                           attempt, False, output=report.output, candidate=cid)
+                for f in report.failing_files:
+                    if self._safe_exists(f):
+                        stage.context[f] = self.ws.read(f)
+            else:
+                self._emit(Step.VERIFIED, "all checks passed", attempt, True, candidate=cid)
+                trial.diff = self._stage_diff(snapshot)
+                if self.cfg.critic_gate:
+                    self._check_cancel()
+                    critique = self.critic.review(trial.diff, stage.task, spec, stage.plan)
+                    trial.critique = critique
+                    msg = "approved" if critique.approved else f"blocked: {len(critique.blockers)} problem(s)"
+                    if critique.issues and critique.approved:
+                        msg += f" with {len(critique.issues)} warning(s)"
+                    self._emit(Step.CRITIQUING, msg, attempt, critique.approved, report=critique.report(),
+                               candidate=cid)
+                    if not critique.approved:
+                        trial.failure = "Code review blocked the change. Fix every blocker:\n" + critique.report()
+            for p in patch.files:
+                if p not in stage.context and self._safe_exists(p):
+                    stage.context[p] = self.ws.read(p)
+        finally:
+            if not keep:
+                self.patcher.restore(before)
+        return trial
+
+    def _run_stage(self, stage: _Stage, spec: ProjectSpecification | None) -> StageResult:
         snapshot: dict[str, str | None] = {}
-        history: list[str] = []
+        seen: set[str] = set()
+        failure = stage.initial_failure
+        duplicate = False
         response = ""
-        failure = ""
+        n = max(1, self.cfg.candidates)
+        touched: list[str] = []
         attempt = 0
         try:
-            self._check_cancel()
-            context, impacts = self.gather_context(task, files)
-            self._emit(Step.SCAN, f"read {len(context)} file(s): {', '.join(context) or '(none)'}",
-                       files=list(context), impacts=impacts)
-            messages = [Message("system", prompts.SYSTEM_PROMPT),
-                        Message("user", prompts.task_message(task, context, impacts))]
-            seen_hashes: set[str] = set()
-
             for attempt in range(1, self.cfg.max_attempts + 1):
+                self._check_cancel()
                 temp = TEMPERATURES[min(attempt - 1, len(TEMPERATURES) - 1)]
-                self._emit(Step.PLAN, f"attempt {attempt}/{self.cfg.max_attempts} at temperature {temp}",
-                           attempt, temperature=temp)
-                response = self._ask(messages, temp, attempt)
-                blocks = parse_blocks(response)
-                self._emit(Step.RESPONSE, f"model replied with {len(blocks)} edit block(s)", attempt,
-                           text=response, blocks=len(blocks))
+                repair = bool(failure)
+                current = {f: self.ws.read(f) for f in stage.context if self._safe_exists(f)}
+                if repair:
+                    self._emit(Step.REPAIRING, f"{stage.label}repair turn {attempt}/{self.cfg.max_attempts} "
+                                               "(fresh context)", attempt, temperature=temp)
+                messages = self._messages(stage, current, failure, duplicate, repair)
+                trials: list[Trial] = []
+                for cid in range(1, n + 1):
+                    t = round(min(temp + CANDIDATE_TEMP_STEP * (cid - 1), 0.9), 2)
+                    label = f" candidate {cid}/{n}" if n > 1 else ""
+                    self._emit(Step.PATCHING, f"{stage.label}attempt {attempt}/{self.cfg.max_attempts}{label} "
+                                              f"at temperature {t}", attempt, temperature=t, candidate=cid)
+                    reply = self._ask_with_tools(messages, t, attempt, stage.tools)
+                    trials.append(self._trial(cid, reply, stage, snapshot, seen, attempt, keep=(n == 1), spec=spec))
+                best = trials[0] if n == 1 else self._select(trials, stage.plan, attempt)
+                response = best.response
+                if n > 1 and best.patch is not None and best.patch.ok:
+                    self.patcher.apply_text(best.response)  # candidates were undone; re-apply the winner
+                if best.patch is not None and best.patch.ok:
+                    touched.extend(f for f in best.patch.files if f not in touched)
+                if best.ok:
+                    return StageResult(True, attempt, touched, "all checks passed", response)
+                failure = best.failure or "verification failed"
+                duplicate = best.duplicate
+        except Cancelled:
+            self._rollback(snapshot, attempt)
+            raise
+        if self.cfg.rollback_on_failure:
+            self._rollback(snapshot, attempt)
+            touched = []
+        return StageResult(False, self.cfg.max_attempts, touched, failure, response)
 
-                digest = hashlib.sha256("\n".join(f"{b.path}\0{b.search}\0{b.replace}"
-                                                  for b in blocks).encode()).hexdigest()
-                duplicate = digest in seen_hashes
-                seen_hashes.add(digest)
+    def _select(self, trials: list[Trial], plan: ExecutionPlan | None, attempt: int) -> Trial:
+        ranked = self.evaluator.rank([t.candidate() for t in trials], plan)
+        best_id = ranked[0].candidate.id
+        scores = {s.candidate.id: round(s.total, 3) for s in ranked}
+        listing = ", ".join(f"#{k}={v}" for k, v in sorted(scores.items()))
+        self._emit(Step.CANDIDATE, f"picked candidate {best_id} of {len(trials)} (scores: {listing})",
+                   attempt, None, scores=scores, chosen=best_id)
+        return next(t for t in trials if t.id == best_id)
 
-                if duplicate:
-                    failure = "Duplicate of an earlier attempt: no new change was produced."
-                    history.append(f"attempt {attempt}: duplicate response")
-                    self._emit(Step.PATCH_FAILED, "duplicate of an earlier attempt", attempt, False)
-                else:
-                    for b in blocks:
-                        if b.path not in snapshot:
-                            try:
-                                snapshot.update(self.patcher.snapshot([b.path]))
-                            except ValueError:  # path outside workspace: the patcher rejects it
-                                pass
-                    patch = self.patcher.apply_text(response)
-                    if not patch.ok:
-                        failure = f"Patch could not be applied:\n{patch.error}"
-                        history.append(f"attempt {attempt}: patch failed")
-                        self._emit(Step.PATCH_FAILED, patch.error.splitlines()[0], attempt, False, error=patch.error)
-                        for b in blocks:
-                            if b.path not in context and self._safe_exists(b.path):
-                                context[b.path] = self.ws.read(b.path)
-                    else:
-                        touched.extend(f for f in patch.files if f not in touched)
-                        created = f" (new: {', '.join(patch.created)})" if patch.created else ""
-                        self._emit(Step.PATCH, f"patched {', '.join(patch.files)}{created}", attempt, True,
-                                   files=patch.files, created=patch.created, diffs=patch.diffs)
-                        report = self.verify(patch.files, attempt)
-                        if report.ok:
-                            history.append(f"attempt {attempt}: verified")
-                            self._emit(Step.VERIFIED, "all checks passed", attempt, True)
-                            outcome = CodingOutcome(True, attempt, touched, report.output, response, history)
-                            self._emit(Step.DONE, f"verified after {attempt} attempt(s)", attempt, True)
-                            return outcome
-                        failure = report.output
-                        history.append(f"attempt {attempt}: verify failed")
-                        self._emit(Step.VERIFY_FAILED, failure.splitlines()[0] if failure else "verify failed",
-                                   attempt, False, output=failure)
-                        for f in report.failing_files:
-                            if self._safe_exists(f):
-                                context[f] = self.ws.read(f)
+    def _rollback(self, snapshot: dict[str, str | None], attempt: int) -> None:
+        if snapshot:
+            self.patcher.restore(snapshot)
+            self._emit(Step.ROLLBACK, f"rolled back {len(snapshot)} file(s)", attempt, None, files=list(snapshot))
 
-                if attempt < self.cfg.max_attempts:
-                    self._check_cancel()
-                    # Fresh 2-message repair turn: the old conversation is dropped on purpose.
-                    current = {f: self.ws.read(f) for f in context if self._safe_exists(f)}
-                    messages = [Message("system", prompts.SYSTEM_PROMPT),
-                                Message("user", prompts.repair_message(task, current, failure, duplicate))]
-                    self._emit(Step.REPAIR, f"repair turn {attempt + 1}/{self.cfg.max_attempts}", attempt + 1)
+    # ---------------------------------------------------------- extensions
+    def _skills(self, task: str) -> tuple[str, list]:
+        if self.ext is None:
+            return task, []
+        skills, task = self.ext.resolve_skills(task)
+        for s in skills:
+            self.report.skills.append(s.name)
+            self._emit(Step.SKILL, f"using skill {s.name}", 0, True, name=s.name)
+        return task, skills
+
+    def _plan_skills(self, plan: ExecutionPlan, skills: list) -> list:
+        if self.ext is None or self.ext.skills is None:
+            return skills
+        have = {s.name for s in skills}
+        for ext in plan.required_extensions:
+            kind, _, name = ext.partition(":")
+            if kind == "skill" and name not in have and name in self.ext.skills.headers:
+                skills.append(self.ext.skills.load(name))
+                have.add(name)
+                self.report.skills.append(name)
+                self._emit(Step.SKILL, f"using skill {name} (from plan)", 0, True, name=name)
+        return skills
+
+    def _tools(self, plan: ExecutionPlan | None, task: str) -> tuple[set[str], str]:
+        if self.ext is None:
+            return set(), ""
+        selected = [e for e in (plan.required_extensions if plan else []) if e.startswith(("plugin:", "mcp:"))]
+        selected += [f"{k}:{n}" for k, n in _EXT_REF.findall(task)]
+        if not selected:
+            return set(), ""
+        tools, problems = self.ext.tools_for(selected)
+        for p in problems:
+            self._emit(Step.TOOL, f"extension unavailable: {p}", 0, False)
+        if not tools:
+            return set(), ""
+        return {t.name for t in tools}, prompts.TOOLS_NOTE + "\n" + self.ext.tools_block(tools)
+
+    def _guidance(self, plan: ExecutionPlan | None, skills: list, tools_text: str, repo_query: str) -> list[Section]:
+        out: list[Section] = []
+        if plan is not None:
+            out.append(("Plan", _render_plan(plan)))
+        if skills:
+            out.append(("Skills", ExtensionBridge.skills_block(skills)))
+        if tools_text:
+            out.append(("Tools", tools_text))
+        ranked = self.repo.build_ranked_context(repo_query, self.cfg.repo_map_tokens)
+        if ranked:
+            out.append(("Repo map", ranked))
+        return out
+
+    def _planner(self, milestone_run: bool) -> ExecutionPlanner:
+        mode = self.cfg.plan_with_model
+        use_model = mode == "always" or (milestone_run and mode == "milestones")
+        ext = self.ext
+        return ExecutionPlanner(self.llm if use_model else None, self.ws,
+                                skills=ext.skills if ext else None, plugins=ext.plugins if ext else None,
+                                mcp=ext.mcp if ext else None)
+
+    # ------------------------------------------------------------------- run
+    def run(self, task: str, files: Sequence[str] = ()) -> CodingOutcome:
+        self.report = RunReport()
+        history: list[str] = []
+        try:
+            self._check_cancel()
+            task, skills = self._skills(task)
+            spec = self._interpret(task)
+            if spec is not None and (spec.complexity == "multi_milestone" or self.cfg.mode == "milestones"):
+                return self._run_milestones(task, spec, skills, history)
+            return self._run_single(task, files, spec, skills, history)
         except Cancelled:
             history.append("cancelled")
-            self._rollback(snapshot, history, attempt)
-            self._emit(Step.CANCELLED, "stopped by user", attempt, False)
-            return CodingOutcome(False, attempt, touched, "stopped by user", response, history, cancelled=True)
+            self._emit(Step.CANCELLED, "stopped by user", 0, False)
+            kept = [f for m in self.report.milestones if m.success for f in m.files]
+            note = " (verified milestones kept)" if kept else ""
+            self._emit(Step.COMPLETED, f"stopped{note}", 0, False)
+            return CodingOutcome(False, 0, kept, "stopped by user", "", history, cancelled=True)
 
-        self._rollback(snapshot, history, attempt)
-        self._emit(Step.DONE, f"failed after {self.cfg.max_attempts} attempt(s)", attempt, False)
-        return CodingOutcome(False, self.cfg.max_attempts, touched, failure, response, history)
+    def _interpret(self, task: str) -> ProjectSpecification | None:
+        if self.cfg.mode == "single":
+            self._emit(Step.INTERPRETING, "single-step task (forced)", 0, None, complexity="single_step")
+            return None
+        likely_big = self.cfg.mode == "milestones" or classify(task) == "multi_milestone"
+        interpreter = GoalInterpreter(self.llm if likely_big else None, num_ctx=self.cfg.num_ctx)
+        summary = self.repo.build_ranked_context("", 300) if likely_big else ""
+        spec = interpreter.interpret(task, summary)
+        self._check_cancel()
+        self.report.spec = spec
+        self.report.complexity = spec.complexity
+        if spec.complexity == "multi_milestone" or self.cfg.mode == "milestones":
+            msg = f"{len(spec.milestones)} milestone(s): " + " -> ".join(m.title for m in spec.milestones)
+        else:
+            msg = "single-step task"
+        self._emit(Step.INTERPRETING, msg, 0, None, complexity=spec.complexity, spec=spec.to_dict())
+        return spec
 
-    def _rollback(self, snapshot: dict[str, str | None], history: list[str], attempt: int) -> None:
-        if self.cfg.rollback_on_failure and snapshot:
-            self.patcher.restore(snapshot)
+    # -------------------------------------------------------------- single
+    def _run_single(self, task: str, files: Sequence[str], spec: ProjectSpecification | None, skills: list,
+                    history: list[str]) -> CodingOutcome:
+        context, impacts = self.gather_context(task, files)
+        self._emit(Step.SCAN, f"read {len(context)} file(s): {', '.join(context) or '(none)'}",
+                   files=list(context), impacts=impacts)
+        plan = self._planner(milestone_run=False).plan(task, context, impacts.splitlines())
+        self._check_cancel()
+        self.report.plans.append(plan)
+        self._emit(Step.PLANNING, f"plan: {', '.join(plan.target_files) or 'files from context'}", 0, None,
+                   plan=plan.to_dict())
+        self._add_files(context, plan.target_files)
+        skills = self._plan_skills(plan, skills)
+        tool_names, tools_text = self._tools(plan, task)
+        stage = _Stage(task, context, impacts, plan, guidance=self._guidance(plan, skills, tools_text, task),
+                       tools=tool_names)
+        result = self._run_stage(stage, spec)
+        history += [f"attempt {i}" for i in range(1, result.attempts + 1)]
+        history.append("verified" if result.success else "failed")
+        if not result.success and self.cfg.rollback_on_failure:
             history.append("rolled back all changes")
-            self._emit(Step.ROLLBACK, f"rolled back {len(snapshot)} file(s)", attempt, None, files=list(snapshot))
+        msg = (f"verified after {result.attempts} attempt(s)" if result.success
+               else f"failed after {result.attempts} attempt(s)")
+        self._emit(Step.COMPLETED, msg, result.attempts, result.success)
+        return CodingOutcome(result.success, result.attempts, result.files, result.failure, result.response, history)
+
+    # ----------------------------------------------------------- milestones
+    def _run_milestones(self, task: str, spec: ProjectSpecification, skills: list,
+                        history: list[str]) -> CodingOutcome:
+        ext = self.ext
+        researcher = TechnicalResearcher(self.ws, ext.mcp if ext else None, ext.plugins if ext else None,
+                                         ext.skills if ext else None)
+        brief = researcher.research(spec, task)
+        self.report.brief = brief
+        self._emit(Step.RESEARCHING, "stack: " + "; ".join(f"{c.subsystem}={c.choice}" for c in brief.choices),
+                   0, None, brief=brief.summary(), notes=brief.notes)
+        self._check_cancel()
+
+        project = "\n".join([spec.goal_summary, *[f"- {c}" for c in spec.constraints]])
+        stack = brief.summary() + ("\n" + "\n".join(brief.notes) if brief.notes else "")
+        all_files: list[str] = []
+        attempts = 0
+        total = len(spec.milestones)
+        last_response = ""
+        for index, milestone in enumerate(spec.milestones, 1):
+            self._check_cancel()
+            self._emit(Step.MILESTONE_START, f"milestone {index}/{total}: {milestone.title}", 0, None,
+                       index=index, total=total, title=milestone.title, milestone=_milestone_dict(milestone))
+            m_text = _milestone_text(milestone, index, total)
+            context, impacts = self.gather_context(m_text)
+            self._add_files(context, milestone.files_hint)
+            self._emit(Step.SCAN, f"read {len(context)} file(s): {', '.join(context) or '(none)'}",
+                       files=list(context), impacts=impacts)
+            plan = self._planner(milestone_run=True).plan(milestone, context, impacts.splitlines(), brief)
+            self._check_cancel()
+            self.report.plans.append(plan)
+            self._emit(Step.PLANNING, f"plan: {', '.join(plan.target_files) or '(none)'}", 0, None,
+                       plan=plan.to_dict(), index=index)
+            self._add_files(context, plan.target_files)
+            m_skills = self._plan_skills(plan, list(skills))
+            tool_names, tools_text = self._tools(plan, m_text)
+            done = "\n".join(m.summary for m in self.report.milestones if m.success)
+            background = [("Project", project), ("Stack", stack), ("Completed milestones", done)]
+            hinted = [f for f in milestone.files_hint + plan.target_files if is_test_file(f)]
+
+            def tests_for(changed: list[str], hinted: list[str] = hinted) -> list[str]:
+                return [f for f in dict.fromkeys(hinted + changed) if is_test_file(f)]
+
+            stage = _Stage(m_text, context, impacts, plan, background,
+                           self._guidance(plan, m_skills, tools_text, m_text), tool_names, tests_for,
+                           label=f"M{index} ")
+            result = self._run_stage(stage, spec)
+            attempts += result.attempts
+            last_response = result.response
+            summary = self._milestone_summary(index, milestone, result.files) if result.success else ""
+            self.report.milestones.append(MilestoneResult(milestone.id, milestone.title, result.success,
+                                                          result.attempts, result.files, summary))
+            verdict = "verified" if result.success else "FAILED"
+            history.append(f"milestone {index} {milestone.title}: {verdict} in {result.attempts} attempt(s)")
+            self._emit(Step.MILESTONE_DONE, f"milestone {index}/{total} {milestone.title}: {verdict}",
+                       result.attempts, result.success, index=index, files=result.files, summary=summary)
+            all_files.extend(f for f in result.files if f not in all_files)
+            if not result.success:
+                note = " (earlier milestones kept)" if index > 1 else ""
+                self._emit(Step.COMPLETED, f"stopped at milestone {index}/{total}{note}", attempts, False)
+                return CodingOutcome(False, attempts, all_files, result.failure, last_response, history)
+
+        ok, failure, extra = self._integration(spec, all_files, project, stack)
+        attempts += extra
+        history.append("integration: " + ("passed" if ok else "FAILED"))
+        self._emit(Step.COMPLETED, f"{total} milestone(s) built and verified" if ok else "integration failed",
+                   attempts, ok, files=all_files)
+        return CodingOutcome(ok, attempts, all_files, "all checks passed" if ok else failure, last_response, history)
+
+    def _integration(self, spec: ProjectSpecification, files: list[str], project: str,
+                     stack: str) -> tuple[bool, str, int]:
+        """Run every test the build created (or the user's command) over the whole result."""
+        tests = [f for f in files if is_test_file(f)]
+        if not files or not (tests or self.cfg.test_command):
+            return True, "", 0
+        self._check_cancel()
+        report = self.verify(files, 0, tests)
+        if report.ok:
+            return True, "", 0
+        criteria = "\n".join(f"- {c}" for c in spec.integration_criteria)
+        task = f"Integration: make the finished program pass all of its tests together.\n{criteria}"
+        context: dict[str, str] = {}
+        self._add_files(context, report.failing_files + files)
+        done = "\n".join(m.summary for m in self.report.milestones if m.success)
+        stage = _Stage(task, context, background=[("Project", project), ("Stack", stack),
+                                                  ("Completed milestones", done)],
+                       guidance=self._guidance(None, [], "", task),
+                       test_files=lambda _changed: tests, initial_failure=report.output, label="integration ")
+        result = self._run_stage(stage, spec)
+        return result.success, result.failure, result.attempts
+
+    def _milestone_summary(self, index: int, m: Milestone, files: list[str]) -> str:
+        """A few lines the next milestones see instead of the transcript."""
+        index_map = self.repo.refresh()
+        sigs: list[str] = []
+        for f in files:
+            idx = index_map.get(f)
+            if idx is None or is_test_file(f):
+                continue
+            sigs += [f"{f}: {s.signature}" for s in idx.symbols if "." not in s.name][:6]
+        body = "\n".join(f"    {s}" for s in sigs[:12])
+        return f"M{index} {m.title} (verified): {', '.join(files)}" + (f"\n{body}" if body else "")
+
+
+# ===================================================================== helpers
+def _render_plan(plan: ExecutionPlan) -> str:
+    parts = []
+    if plan.target_files:
+        parts.append("Files: " + ", ".join(plan.target_files))
+    if plan.steps:
+        parts.append("Steps:\n" + "\n".join(f"- {s}" for s in plan.steps))
+    if plan.edge_cases:
+        parts.append("Handle:\n" + "\n".join(f"- {e}" for e in plan.edge_cases))
+    if plan.caller_impacts:
+        parts.append("Keep working:\n" + "\n".join(f"- {c}" for c in plan.caller_impacts[:8]))
+    if plan.verification_steps:
+        parts.append("Verified by:\n" + "\n".join(f"- {v}" for v in plan.verification_steps))
+    return "\n".join(parts)
+
+
+def _milestone_text(m: Milestone, index: int, total: int) -> str:
+    lines = [f"Milestone {index}/{total}: {m.title}", f"Goal: {m.goal}"]
+    if m.deliverables:
+        lines.append("Deliverables:\n" + "\n".join(f"- {d}" for d in m.deliverables))
+    if m.files_hint:
+        lines.append("Files: " + ", ".join(m.files_hint))
+    if m.acceptance:
+        lines.append("Done when:\n" + "\n".join(f"- {a}" for a in m.acceptance))
+    lines.append("Write complete, working code and real tests for this milestone only.")
+    return "\n".join(lines)
+
+
+def _milestone_dict(m: Milestone) -> dict:
+    return {"id": m.id, "title": m.title, "goal": m.goal, "files": list(m.files_hint)}

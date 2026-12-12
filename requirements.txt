@@ -2,3 +2,4 @@
 psutil>=5.9   # optional: more accurate core/RAM detection
 pytest>=8     # tests
 ruff>=0.5     # lint gate used by the coding loop after each patch
+# tree-sitter-language-pack>=0.7   # optional: tree-sitter repo map for C++/TS/JS/Rust/C#/Lua
