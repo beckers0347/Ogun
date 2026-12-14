@@ -85,8 +85,8 @@ CATALOG: tuple[Capability, ...] = (
     Capability(re.compile(r"\b(web|http|api|server|endpoint|rest)", re.I),
                (_p("fastapi"), _p("flask"), _s("http.server")),
                "http.server + json from the standard library"),
-    Capability(re.compile(r"\b(database|sql|store|persist\w*)", re.I),
-               (_s("sqlite3"),), "sqlite3 (standard library)"),
+    Capability(re.compile(r"\b(database|sql|store|storage|persist\w*)", re.I),
+               (_s("sqlite3"), _s("json")), "sqlite3 (standard library)"),
     Capability(re.compile(r"\b(csv|table|dataframe|spreadsheet|data analysis)", re.I),
                (_p("pandas"), _p("polars"), _s("csv")), "csv + statistics modules"),
     Capability(re.compile(r"\b(plot|chart|graph|visuali[sz]\w*)", re.I),
@@ -101,8 +101,38 @@ CATALOG: tuple[Capability, ...] = (
     Capability(re.compile(r"\b(test\w*|verif\w*)", re.I),
                (_p("pytest"), _s("unittest")), "unittest (standard library)"),
     Capability(re.compile(r"\b(config\w*|settings|json|yaml|toml)", re.I),
-               (_p("PyYAML"), _s("tomllib"), _s("json")), "json / tomllib (standard library)"),
+               (_s("json"), _s("tomllib"), _p("PyYAML")), "json / tomllib (standard library)"),
 )
+# File formats imply a library: "stored in todo.json" means json, whatever is installed.
+FORMAT_LIBRARIES: dict[str, str] = {
+    "json": "json", "yaml": "PyYAML", "yml": "PyYAML", "toml": "tomllib", "csv": "csv",
+    "db": "sqlite3", "sqlite": "sqlite3", "sqlite3": "sqlite3", "wav": "wave",
+}
+# Other ways people name a catalog option.
+ALIASES: dict[str, str] = {"yaml": "PyYAML", "pyyaml": "PyYAML", "sqlite": "sqlite3", "qt": "PySide6",
+                           "pyside": "PySide6", "opencv": "opencv-python", "pillow": "Pillow", "pil": "Pillow",
+                           "sklearn": "scikit-learn", "pytorch": "torch"}
+_FILE_EXT = re.compile(r"\b[\w-]+\.(\w{2,7})\b")
+
+
+def requested_options(request: str) -> list[str]:
+    """Catalog options the user named, directly ("use flask"), by alias ("yaml") or through a
+    file format ("stored in todo.json"). These override the researcher's own preference."""
+    names = {o.name for c in CATALOG for o in c.options}
+    lower = {n.lower(): n for n in names}
+    found: list[str] = []
+    for word in re.findall(r"[A-Za-z][\w.+-]*", request):
+        key = word.lower().rstrip(".")
+        name = lower.get(key) or ALIASES.get(key)
+        if name and name not in found:
+            found.append(name)
+    for ext in _FILE_EXT.findall(request):
+        name = FORMAT_LIBRARIES.get(ext.lower())
+        if name and name not in found:
+            found.append(name)
+    return found
+
+
 TOOLS = ("git", "ruff", "ollama", "node", "ffmpeg", "blender", "docker")
 _STDLIB = set(getattr(sys, "stdlib_module_names", ()))
 
@@ -165,14 +195,20 @@ class TechnicalResearcher:
         return env
 
     # --------------------------------------------------------------- choices
-    def choose(self, subsystem: Subsystem) -> LibraryChoice:
+    def choose(self, subsystem: Subsystem, requested: list[str] | tuple[str, ...] = ()) -> LibraryChoice:
         text = f"{subsystem.name.replace('_', ' ')} {subsystem.purpose}"
         matches = [c for c in CATALOG if c.pattern.search(text)]
         if not matches:
             return LibraryChoice(subsystem.name, "Python standard library", "stdlib",
                                  notes="no special libraries needed")
-        cap = matches[0]
         alternatives = [o.name for c in matches for o in c.options]
+        for name in requested:  # the user's own choice beats preference order and what is installed
+            opt = next((o for c in matches for o in c.options if o.name == name), None)
+            if opt is not None:
+                hint = f"pip install {opt.pip}" if opt.kind == "package" and not self.available(opt) else ""
+                return LibraryChoice(subsystem.name, opt.name, "requested", alternatives, hint,
+                                     "named in the request")
+        cap = matches[0]
         for opt in cap.options:
             if self.available(opt):
                 better = next((o for o in cap.options if o.kind == "package" and not self.available(o)), None)
@@ -207,8 +243,11 @@ class TechnicalResearcher:
     def research(self, spec: ProjectSpecification | None = None, request: str = "") -> ResearchBrief:
         request = request or (spec.request if spec else "")
         subsystems = list(spec.subsystems) if spec and spec.subsystems else [Subsystem("task", request)]
-        choices = [self.choose(s) for s in subsystems]
+        requested = requested_options(request)
+        choices = [self.choose(s, requested) for s in subsystems]
         servers, tools, plugins, skills, notes = self._extensions(request)
+        if requested:
+            notes.append("Named in the request (always used): " + ", ".join(requested))
         missing = [c.install_hint for c in choices if c.install_hint]
         if missing:
             notes.append("Optional upgrades (everything works without them): " + ", ".join(sorted(set(missing))))

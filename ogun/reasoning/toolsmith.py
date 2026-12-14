@@ -103,6 +103,9 @@ the project folder and cannot leave it.
 - Never delete files, run shell commands or use the network unless the request explicitly needs it."""
 
 
+# The placeholder name in prompts.TOOL_REQUEST_NOTE; live qwen2.5-coder:14b replies echo it back.
+EXAMPLE_NAMES = frozenset({"snake_case", "tool_name", "name"})
+
 @dataclass(frozen=True)
 class ToolNeed:
     """A capability Ogun is missing: from the model (<tool_request>) or typed by the user."""
@@ -132,6 +135,8 @@ class ToolNeed:
             if not isinstance(data, dict) or not str(data.get("purpose", "")).strip():
                 continue
             name = re.sub(r"[^a-z0-9_]", "_", str(data.get("name", "")).lower()).strip("_")
+            if name in EXAMPLE_NAMES or str(data["purpose"]).strip() in ("...", "…"):
+                continue  # the model copied the example from the instructions, not a real need
             need = cls(name, str(data["purpose"]).strip()) if NAME.match(name) else cls.from_description(
                 str(data["purpose"]))
             inputs = data.get("inputs") if isinstance(data.get("inputs"), dict) else {}

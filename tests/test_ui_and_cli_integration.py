@@ -410,9 +410,13 @@ def test_cli_candidates_flag_reaches_the_loop(tmp_path, monkeypatch, capsys, fla
 
     class FakeClient:
         model = "fake-model"
+        ctx_note = ""
 
-        def __init__(self, *a, **k):
-            pass
+        def __init__(self, cfg=None, profile=None, **k):
+            self.profile = profile
+
+        def fit_context(self):
+            return self.profile
 
     def fake_run(self, task, files=()):
         seen["candidates"], seen["task"] = self.cfg.candidates, task

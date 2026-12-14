@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import dataclasses
 import json
+import os
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
 from typing import Any, Protocol
 
+from . import hardware
 from .config import OgunConfig
 from .types import HardwareProfile, Message
 
@@ -19,7 +22,7 @@ class LLMError(RuntimeError):
 class ChatModel(Protocol):
     """What every layer needs from a model. LLMClient implements it; tests pass fakes."""
 
-    def chat(self, messages: Sequence[Message], temperature: float = 0.2) -> str: ...
+    def chat(self, messages: Sequence[Message], temperature: float = 0.2, seed: int | None = None) -> str: ...
 
 
 class LLMClient:
@@ -27,6 +30,7 @@ class LLMClient:
         self.config = config
         self.profile = profile
         self._model = model or config.model_override
+        self.ctx_note = ""  # why num_ctx is what it is, after fit_context()
 
     # ---------------------------------------------------------------- transport
     def _post(self, url: str, payload: dict[str, Any], stream: bool) -> Any:
@@ -83,27 +87,66 @@ class LLMClient:
         self._model = chosen or self.profile.preferred_model
         return self._model
 
+    # ---------------------------------------------------------------- context
+    def fit_context(self) -> HardwareProfile:
+        """Shrink num_ctx so the model stays in free VRAM, and return the profile to use.
+
+        Total VRAM decides the tier, but other programs (editors, browsers, game engines)
+        hold part of it. A context that does not fit makes Windows page GPU memory to system
+        RAM, and generation drops from ~50 to ~2 tokens/s with no error anywhere. Anything
+        that cannot be measured keeps the tier default."""
+        if self.config.backend != "ollama" or self.config.num_ctx_override or not self.profile.vram_gb:
+            return self.profile
+        base = self.config.ollama_url.rstrip("/")
+        try:
+            model = self.model
+            show = self._post(base + "/api/show", {"model": model}, stream=False)
+            tags = self._get(base + "/api/tags").get("models", [])
+            loaded = self._get(base + "/api/ps").get("models", [])
+        except (LLMError, ValueError, OSError):
+            return self.profile
+        info = show.get("model_info") or {}
+        weights = next((m.get("size", 0) for m in tags if m.get("name") == model), 0) / 1024**3
+        cache = os.environ.get("OLLAMA_KV_CACHE_TYPE", "f16")
+        per_token = hardware.kv_bytes_per_token(info, cache)
+        free = hardware.gpu_free_gb()
+        if not weights or not per_token or free is None:
+            return self.profile
+        # VRAM Ollama already holds is reclaimable: this model is reloaded at the new size and
+        # idle models are evicted to make room.
+        free += sum(m.get("size_vram", 0) for m in loaded) / 1024**3
+        arch = info.get("general.architecture", "")
+        max_ctx = min(self.profile.num_ctx, int(info.get(f"{arch}.context_length") or self.profile.num_ctx))
+        ctx = hardware.fit_num_ctx(max_ctx, weights, per_token, free)
+        if ctx < self.profile.num_ctx:
+            self.ctx_note = (f"context {ctx} (tier default {self.profile.num_ctx} does not fit in "
+                             f"{free:.1f} GB free VRAM; close GPU-heavy apps for more)")
+        self.profile = dataclasses.replace(self.profile, num_ctx=ctx)
+        return self.profile
+
     # ---------------------------------------------------------------- chat
-    def _payload(self, messages: Sequence[Message], temperature: float, stream: bool) -> tuple[str, dict]:
+    def _payload(self, messages: Sequence[Message], temperature: float, stream: bool,
+                 seed: int | None = None) -> tuple[str, dict]:
         msgs = [m.to_dict() for m in messages]
         if self.config.backend == "openai":
             url = self.config.openai_url.rstrip("/") + "/chat/completions"
             return url, {"model": self.model, "messages": msgs, "temperature": temperature,
-                         "seed": self.config.seed, "stream": stream}
+                         "seed": self.config.seed if seed is None else seed, "stream": stream}
         url = self.config.ollama_url.rstrip("/") + "/api/chat"
-        opts = self.config.ollama_options(self.profile.num_ctx, self.profile.num_thread, temperature)
+        opts = self.config.ollama_options(self.profile.num_ctx, self.profile.num_thread, temperature, seed)
         return url, {"model": self.model, "messages": msgs, "options": opts, "stream": stream,
                      "keep_alive": self.config.keep_alive}
 
-    def chat(self, messages: Sequence[Message], temperature: float = 0.2) -> str:
-        url, payload = self._payload(messages, temperature, stream=False)
+    def chat(self, messages: Sequence[Message], temperature: float = 0.2, seed: int | None = None) -> str:
+        url, payload = self._payload(messages, temperature, stream=False, seed=seed)
         data = self._post(url, payload, stream=False)
         if self.config.backend == "openai":
             return data["choices"][0]["message"]["content"]
         return data["message"]["content"]
 
-    def stream(self, messages: Sequence[Message], temperature: float = 0.2) -> Iterator[str]:
-        url, payload = self._payload(messages, temperature, stream=True)
+    def stream(self, messages: Sequence[Message], temperature: float = 0.2,
+               seed: int | None = None) -> Iterator[str]:
+        url, payload = self._payload(messages, temperature, stream=True, seed=seed)
         resp = self._post(url, payload, stream=True)
         with resp:
             for raw in resp:

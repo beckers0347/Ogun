@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import inspect
 import re
 import shlex
 import shutil
@@ -35,7 +36,7 @@ from ogun.core.types import CodingOutcome, Message, PatchResult
 from ogun.core.workspace import Workspace
 from ogun.reasoning.critic import DiffCritic
 from ogun.reasoning.evaluator import Candidate, CandidateEvaluator
-from ogun.reasoning.interpreter import GoalInterpreter, classify
+from ogun.reasoning.interpreter import GoalInterpreter, classify, wants_answer
 from ogun.reasoning.planner import ExecutionPlanner
 from ogun.reasoning.researcher import TechnicalResearcher
 from ogun.reasoning.schema import Critique, ExecutionPlan, Milestone, ProjectSpecification, ResearchBrief
@@ -49,6 +50,7 @@ from .repo_map import RepoMap
 
 TEMPERATURES: tuple[float, ...] = (0.2, 0.3, 0.45)
 CANDIDATE_TEMP_STEP = 0.15
+CANDIDATE_SEED_BASE = 1000
 _IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]{2,}\b")
 _PATHLIKE = re.compile(r"[\w./\\-]+\.\w{1,6}")
 _EXT_REF = re.compile(r"\b(plugin|mcp):([A-Za-z0-9_.-]+)")
@@ -323,23 +325,27 @@ class CodingLoop:
         return found or list(fallback)
 
     # ------------------------------------------------------------------- llm
-    def _ask(self, messages: list[Message], temperature: float, attempt: int) -> str:
-        stream = getattr(self.llm, "stream", None)
-        if not (self.cfg.stream and callable(stream)):
-            reply = self.llm.chat(messages, temperature=temperature)
+    def _streams(self) -> bool:
+        return bool(self.cfg.stream and callable(getattr(self.llm, "stream", None)))
+
+    def _ask(self, messages: list[Message], temperature: float, attempt: int, seed: int | None = None) -> str:
+        if not self._streams():
+            reply = self.llm.chat(messages, **_sampling(self.llm.chat, temperature, seed))
             self._check_cancel()
             return reply
+        stream = self.llm.stream  # type: ignore[attr-defined]
         parts: list[str] = []
-        for chunk in stream(messages, temperature=temperature):
+        for chunk in stream(messages, **_sampling(stream, temperature, seed)):
             self._check_cancel()
             parts.append(chunk)
             self._emit(Step.TOKEN, chunk, attempt, text=chunk)
         return "".join(parts)
 
-    def _ask_with_tools(self, messages: list[Message], temperature: float, attempt: int, tools: set[str]) -> str:
+    def _ask_with_tools(self, messages: list[Message], temperature: float, attempt: int, tools: set[str],
+                        seed: int | None = None) -> str:
         """Ask for edits; if the model asks for tools instead, run them and ask again in a
         fresh 2-message turn with the (truncated) results at the tail."""
-        reply = self._ask(messages, temperature, attempt)
+        reply = self._ask(messages, temperature, attempt, seed)
         self._note_tool_requests(reply, attempt)
         rounds = 0
         while (self.ext is not None and tools and rounds < self.cfg.max_tool_rounds
@@ -356,7 +362,7 @@ class CodingLoop:
             results, _ = truncate(self.ext.results_block(outcomes), max(2000, int(self.budget.chars * 0.15)))
             messages = [messages[0], Message("user", f"{messages[1].content}\n\n## Tool results\n{results}"
                                                      f"\n\n{prompts.TOOL_FOLLOWUP}")]
-            reply = self._ask(messages, temperature, attempt)
+            reply = self._ask(messages, temperature, attempt, seed)
             self._note_tool_requests(reply, attempt)
         return reply
 
@@ -404,6 +410,12 @@ class CodingLoop:
         self._emit(Step.RESPONSE, f"model replied with {len(blocks)} edit block(s)", attempt,
                    text=reply, blocks=len(blocks), candidate=cid)
         trial = Trial(cid, reply)
+        if not blocks:
+            # Not a "duplicate": tell the model what was actually wrong, with the format.
+            trial.failure = prompts.NO_BLOCKS_FEEDBACK
+            self._emit(Step.PATCH_FAILED, "reply had no SEARCH/REPLACE blocks", attempt, False,
+                       error=trial.failure, candidate=cid)
+            return trial
         digest = hashlib.sha256("\n".join(f"{b.path}\0{b.search}\0{b.replace}" for b in blocks).encode()).hexdigest()
         if digest in seen:
             trial.duplicate = True
@@ -495,7 +507,9 @@ class CodingLoop:
                     label = f" candidate {cid}/{n}" if n > 1 else ""
                     self._emit(Step.PATCHING, f"{stage.label}attempt {attempt}/{self.cfg.max_attempts}{label} "
                                               f"at temperature {t}", attempt, temperature=t, candidate=cid)
-                    reply = self._ask_with_tools(messages, t, attempt, stage.tools)
+                    # Best-of-N: a distinct seed per candidate, or a fixed seed makes them identical.
+                    seed = None if n == 1 else CANDIDATE_SEED_BASE + 100 * attempt + cid
+                    reply = self._ask_with_tools(messages, t, attempt, stage.tools, seed)
                     trials.append(self._trial(cid, reply, stage, snapshot, seen, attempt, keep=(n == 1), spec=spec))
                 best = trials[0] if n == 1 else self._select(trials, stage.plan, attempt)
                 response = best.response
@@ -598,6 +612,8 @@ class CodingLoop:
             server = mcp_request(task)
             if server is not None:
                 return self._connect_mcp(server, history)
+            if self.cfg.mode != "milestones" and wants_answer(task):
+                return self._answer(task, files, history)
             spec = self._interpret(task)
             if spec is not None and (spec.complexity == "multi_milestone" or self.cfg.mode == "milestones"):
                 return self._run_milestones(task, spec, skills, history)
@@ -622,6 +638,24 @@ class CodingLoop:
         history.append(f"mcp connect '{query}': {'ok' if ok else 'failed'}")
         self._emit(Step.COMPLETED, "connected" if ok else "not connected", 0, ok)
         return CodingOutcome(ok, 0, [], report, report, history)
+
+    def _answer(self, task: str, files: Sequence[str], history: list[str]) -> CodingOutcome:
+        """A question gets a prose answer grounded in the files it names; nothing is edited."""
+        self._emit(Step.INTERPRETING, "question: answering directly (no file changes)", 0, None,
+                   complexity="answer")
+        context, _ = self.gather_context(task, files)
+        if context:
+            self._emit(Step.SCAN, f"read {len(context)} file(s): {', '.join(context)}", files=list(context))
+        fitted = fit_files(context, max(self.budget.chars - len(task) - 800, 0))
+        messages = [Message("system", prompts.ANSWER_SYSTEM_PROMPT),
+                    Message("user", prompts.answer_message(task, fitted))]
+        reply = self._ask(messages, 0.3, 0).strip()
+        self._emit(Step.RESPONSE, "answered", 0, True, text=reply, blocks=0)
+        history.append("answered")
+        ok = bool(reply)
+        self._emit(Step.COMPLETED, "answered" if ok else "the model returned an empty reply", 0, ok)
+        return CodingOutcome(ok, 0, [], "" if ok else "empty reply from the model", reply, history,
+                             streamed=self._streams())
 
     def _interpret(self, task: str) -> ProjectSpecification | None:
         if self.cfg.mode == "single":
@@ -771,6 +805,23 @@ class CodingLoop:
 
 
 # ===================================================================== helpers
+def _sampling(fn: Callable, temperature: float, seed: int | None) -> dict:
+    """Keyword arguments for chat()/stream(). ``seed`` is passed only to models that accept
+    it, so simple ChatModel implementations (and test fakes) keep working."""
+    kw: dict = {"temperature": temperature}
+    if seed is not None and _accepts_seed(fn):
+        kw["seed"] = seed
+    return kw
+
+
+def _accepts_seed(fn: Callable) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return "seed" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values())
+
+
 def _render_plan(plan: ExecutionPlan) -> str:
     parts = []
     if plan.target_files:

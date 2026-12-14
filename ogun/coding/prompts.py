@@ -32,6 +32,28 @@ the new lines
 - Before the blocks, write a short plan (at most 5 bullet points). After the blocks, write nothing else.
 """
 
+ANSWER_SYSTEM_PROMPT = """You are Ogun, a senior software engineer running locally on the user's machine.
+
+The user asked a question; they did not ask you to change files. Answer it directly.
+- Lead with the answer, then a short explanation or example if it helps. No padding, no lectures.
+- When files are shown, ground the answer in them and name the file and function you mean.
+- If the files do not cover the question, answer from general knowledge and say what you assumed.
+- Never write SEARCH/REPLACE blocks here. Code examples go in ordinary fenced code blocks.
+"""
+
+NO_BLOCKS_FEEDBACK = """Your reply contained no SEARCH/REPLACE blocks, so nothing was changed. This task needs file edits.
+
+To create a new file, leave SEARCH empty and put the whole file in REPLACE:
+
+path/to/new_file.py
+<<<<<<< SEARCH
+=======
+print("full file contents here")
+>>>>>>> REPLACE
+
+To edit an existing file, SEARCH holds the exact current lines and REPLACE holds the new lines.
+Use real paths (not path/to/). If a file you need is not shown, create it; do not ask for its contents."""
+
 TASK_INSTRUCTIONS = (
     "Read the context, plan briefly, then emit SEARCH/REPLACE blocks that complete the task. "
     "Callers listed in the context must keep working."
@@ -92,6 +114,12 @@ def task_message(task: str, files: dict[str, str], impacts: str = "", background
     tail = f"\n\n## Callers and impacts\n{impacts}" if impacts else ""
     return (f"{TASK_INSTRUCTIONS}{_render(background)}\n\n## Task\n{task}{_render(guidance)}"
             f"\n\n## Files\n{ctx}{tail}")
+
+
+def answer_message(question: str, files: dict[str, str]) -> str:
+    """The question first, the files it mentions last (same cache rule as task_message)."""
+    ctx = f"\n\n## Files\n{render_files(files)}" if files else ""
+    return f"## Question\n{question}{ctx}"
 
 
 def repair_message(task: str, files: dict[str, str], failure: str, duplicate: bool = False,

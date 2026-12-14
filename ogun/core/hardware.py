@@ -97,6 +97,61 @@ def gpu_vram_gb() -> tuple[float, str | None]:
         return 0.0, None
 
 
+# Context sizes tried from the largest the tier allows down to the smallest useful one.
+CTX_STEPS: tuple[int, ...] = (32768, 24576, 16384, 12288, 8192, 6144, 4096)
+MIN_CTX = 4096
+# Bytes per KV-cache element for OLLAMA_KV_CACHE_TYPE (q8_0/q4_0 include their block scales).
+KV_BYTES: dict[str, float] = {"f16": 2.0, "q8_0": 34 / 32, "q4_0": 18 / 32}
+# Measured on an RTX 5070 (12 GB) with qwen2.5-coder:14b: Ollama's resident size is the GGUF size
+# plus the KV cache; keeping ~0.8 GB more free than that avoids Windows paging VRAM to system RAM,
+# which cut generation from ~52 to ~2 tokens/s.
+COMPUTE_OVERHEAD_GB = 0.3
+HEADROOM_GB = 0.5
+
+
+def gpu_free_gb() -> float | None:
+    """Free memory on the largest NVIDIA GPU right now, or None when it cannot be read."""
+    exe = shutil.which("nvidia-smi")
+    if not exe:
+        return None
+    try:
+        out = subprocess.run([exe, "--query-gpu=memory.total,memory.free", "--format=csv,noheader,nounits"],
+                             capture_output=True, text=True, timeout=8)
+        rows = [[float(x) for x in line.split(",")] for line in out.stdout.strip().splitlines() if line.strip()]
+        return max(rows)[1] / 1024 if rows else None
+    except Exception:
+        return None
+
+
+def kv_bytes_per_token(model_info: dict, cache_type: str = "f16") -> float | None:
+    """K and V bytes per context token, from Ollama's /api/show ``model_info``."""
+    try:
+        arch = model_info["general.architecture"]
+        layers = int(model_info[f"{arch}.block_count"])
+        kv_heads = int(model_info.get(f"{arch}.attention.head_count_kv") or model_info[f"{arch}.attention.head_count"])
+        k_len = model_info.get(f"{arch}.attention.key_length")
+        v_len = model_info.get(f"{arch}.attention.value_length")
+        if not (k_len and v_len):
+            k_len = v_len = int(model_info[f"{arch}.embedding_length"]) // int(model_info[f"{arch}.attention.head_count"])
+    except (KeyError, TypeError, ValueError, ZeroDivisionError):
+        return None
+    return layers * kv_heads * (int(k_len) + int(v_len)) * KV_BYTES.get(cache_type.lower(), 2.0)
+
+
+def fit_num_ctx(max_ctx: int, weights_gb: float, kv_per_token: float, available_gb: float) -> int:
+    """Largest context window whose weights + KV cache + overhead stay inside free VRAM.
+
+    Over-committing does not fail on Windows: the driver pages VRAM to system RAM and the
+    model slows down ~25x, so this stays inside the measured free memory instead."""
+    for ctx in CTX_STEPS:
+        if ctx > max_ctx:
+            continue
+        need = weights_gb + ctx * kv_per_token / 1024**3 + COMPUTE_OVERHEAD_GB + HEADROOM_GB
+        if need <= available_gb:
+            return ctx
+    return min(MIN_CTX, max_ctx)
+
+
 def classify_tier(ram_gb: float, vram_gb: float) -> int:
     if ram_gb >= 31 or vram_gb >= 12:
         return 3

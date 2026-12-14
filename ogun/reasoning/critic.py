@@ -24,8 +24,11 @@ from ogun.core.types import Message
 from . import prompts
 from .schema import Critique, ExecutionPlan, Issue, ProjectSpecification, extract_json
 
-STUB = re.compile(r"#\s*(todo|fixme|xxx|hack)\b|\b(placeholder|stub(bed)?|not implemented( yet)?)\b"
-                  r"|raise\s+NotImplementedError|\bmock(ed)? (data|implementation|response)\b", re.I)
+# A marker is "# TODO", or any case followed by ':', '(' or '-' ("# todo: later"). A plain
+# comment such as "# Todo storage path" in a todo-list app is ordinary prose, not a stub.
+STUB = re.compile(r"#\s*(?:TODO|FIXME|XXX|HACK)\b|#\s*(?i:todo|fixme|xxx|hack)\s*[:(\-]"
+                  r"|(?i:\b(?:placeholder|stub(?:bed)?|not implemented(?: yet)?)\b"
+                  r"|raise\s+NotImplementedError|\bmock(?:ed)? (?:data|implementation|response)\b)")
 REMOVAL_WORDS = re.compile(r"\b(remove|delete|drop|deprecate|get rid of|strip out|clean ?up|replace|rename|"
                            r"refactor|move)\w*", re.I)
 _DEF = re.compile(r"^(\s*)(?:async\s+)?def\s+(\w+)\s*\(")

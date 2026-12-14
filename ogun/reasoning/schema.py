@@ -96,7 +96,7 @@ class ProjectSpecification:
 class LibraryChoice:
     subsystem: str
     choice: str            # what to build with (always set)
-    kind: str              # "installed", "stdlib", "executable" or "fallback"
+    kind: str              # "requested", "installed", "stdlib", "executable" or "fallback"
     alternatives: list[str] = field(default_factory=list)
     install_hint: str = ""  # better option that is not installed yet
     notes: str = ""
@@ -116,8 +116,11 @@ class ResearchBrief:
         return next((c for c in self.choices if c.subsystem == subsystem), None)
 
     def summary(self) -> str:
-        lines = [f"- {c.subsystem}: {c.choice} ({c.kind})" + (f"; better: {c.install_hint}" if c.install_hint else "")
-                 for c in self.choices]
+        def hint(c: LibraryChoice) -> str:
+            if not c.install_hint:
+                return ""
+            return f"; install: {c.install_hint}" if c.kind == "requested" else f"; better: {c.install_hint}"
+        lines = [f"- {c.subsystem}: {c.choice} ({c.kind}){hint(c)}" for c in self.choices]
         return "\n".join(lines)
 
 

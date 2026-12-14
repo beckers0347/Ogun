@@ -78,8 +78,10 @@ ToolSmithFactory = Callable[[str | None], ToolSmith]
 
 def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], cancel: threading.Event) -> CodingLoop:
     cfg = OgunConfig.from_env()
-    profile = hardware.probe()
-    client = LLMClient(cfg, profile, model=req.model or None)
+    client = LLMClient(cfg, hardware.probe(), model=req.model or None)
+    profile = client.fit_context()
+    if client.ctx_note:
+        sink(LoopEvent(Step.SCAN, client.ctx_note, 0, None))
     ws = Workspace(req.repo)
     return CodingLoop(client, ws,
                       LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None,

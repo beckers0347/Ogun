@@ -225,8 +225,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     from ogun.coding.loop import CodingLoop, LoopConfig
     from ogun.reasoning.evaluator import default_n
 
-    prof = hardware.probe()
-    client = LLMClient(cfg, prof, model=args.model)
+    client = LLMClient(cfg, hardware.probe(), model=args.model)
+    prof = client.fit_context()
     ws = Workspace(args.repo)
     loop = CodingLoop(
         client, ws,
@@ -238,6 +238,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     )
     print(f"[ogun] tier {prof.tier} | model {client.model} | ctx {prof.num_ctx} | threads {prof.num_thread} "
           f"| candidates {loop.cfg.candidates}", file=sys.stderr)
+    if client.ctx_note:
+        print(f"[ogun] {client.ctx_note}", file=sys.stderr)
 
     def once(task: str) -> int:
         try:
@@ -246,7 +248,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
             print(f"[ogun] {exc}\nStart Ollama with:  ollama serve", file=sys.stderr)
             return 2
         if out.attempts == 0 and not out.cancelled and out.final_response:  # answered without a coding run
-            print(out.final_response)
+            if not out.streamed:  # streamed answers were already printed token by token
+                print(out.final_response)
             return 0 if out.success else 1
         for need in loop.report.tool_requests:
             print(f"[ogun] the model asked for a tool Ogun lacks: {need.name} ({need.purpose})\n"

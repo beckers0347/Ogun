@@ -28,6 +28,39 @@ _LEAD = re.compile(r"^(?:build|create|make|write|develop|give)\s+(?:me\s+)?(?:a|
 _TAIL = re.compile(r"\s+(?:for|in|with|using)\s+.+$", re.I)
 
 
+_QUESTION = re.compile(
+    r"^\s*(?:what|why|how|when|where|which|who|whose|is|are|was|were|does|do|did|can|could|should|would|"
+    r"will|explain|describe|tell me|summari[sz]e|compare|walk me through|help me understand|what's|whats)\b",
+    re.I)
+_ASK_TO_DO = re.compile(r"^\s*(?:can|could|would|will)\s+you\b|^\s*(?:please\s+)?(?:can|could)\s+u\b", re.I)
+_EDIT_VERB = re.compile(
+    r"\b(?:add|create|write|make|build|implement|fix|change|edit|update|refactor|rename|remove|delete|"
+    r"replace|generate|convert|port|migrate|rewrite|modify|insert|patch|set\s+up|scaffold)\b", re.I)
+_IMPERATIVE = re.compile(r"^\s*(?:please\s+|then\s+|and\s+|now\s+)*" + _EDIT_VERB.pattern, re.I)
+_JOINED_EDIT = re.compile(r"\b(?:and|then|,)\s*(?:please\s+|also\s+)?" + _EDIT_VERB.pattern, re.I)
+_SENTENCES = re.compile(r"(?<=[.?!])\s+|\n+")
+
+
+def wants_answer(request: str) -> bool:
+    """True when the user asked a question rather than for a change.
+
+    'What does a decorator do?' and 'How does main.py load plugins?' are questions.
+    'Can you add retries to fetch()?', 'Why does test_x fail? Fix it.' and
+    'Create todo.py' ask for edits. The coding loop answers questions in prose
+    instead of demanding SEARCH/REPLACE blocks for them."""
+    text = request.strip()
+    if not text:
+        return False
+    sentences = [s for s in _SENTENCES.split(text) if s.strip()]
+    if any(_IMPERATIVE.match(s) for s in sentences) or _JOINED_EDIT.search(text):
+        return False  # an instruction anywhere ("... Fix it.", "explain and fix") makes it a task
+    if _ASK_TO_DO.match(text):
+        return not _EDIT_VERB.search(text)  # "can you add X" is a polite edit request
+    if _QUESTION.match(text):
+        return True
+    return text.endswith("?")  # no instruction anywhere, so the "?" decides
+
+
 def max_files_for_context(num_ctx: int) -> int:
     """How many files one milestone may touch so source + reply fit the local context."""
     if num_ctx <= 4096:
@@ -54,7 +87,22 @@ def capabilities(request: str) -> list[str]:
     return [p for p in parts if len(p) > 1][:8]
 
 
+_CODE_FILE = re.compile(r"[\w./\\-]+\.(?:py|pyw|js|mjs|ts|tsx|jsx|rs|go|cs|cpp|cc|cxx|c|h|hpp|java|kt|rb|lua|"
+                        r"sh|ps1|php|swift)\b", re.I)
+_TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*$|[^/]*_test\.\w+$)", re.I)
+SMALL_TASK_WORDS = 80
+
+
+def code_files(request: str) -> set[str]:
+    """Source files a request names ("todo.py", "src/app.ts"). Data files such as todo.json
+    are not code: naming one is a format choice, not another module to build."""
+    return {f.replace("\\", "/").lstrip("./").lower() for f in _CODE_FILE.findall(request)}
+
+
 def classify(request: str) -> str:
+    # One named source file is one pass, however many features it lists ("add, list and remove").
+    if len(code_files(request)) == 1 and len(request.split()) <= SMALL_TASK_WORDS:
+        return "single_step"
     caps = capabilities(request)
     if _BIG_SIGNALS.search(request) and (len(caps) >= 2 or len(request.split()) > 25):
         return "multi_milestone"
@@ -156,7 +204,29 @@ class GoalInterpreter:
                                     source="heuristic")
 
     # ------------------------------------------------------------- enforce
+    def _collapse_one_file_plan(self, spec: ProjectSpecification) -> ProjectSpecification:
+        """Milestones that all build the same source file are one job. Splitting them makes a
+        small model write the whole file in milestone 1 anyway, then fail that milestone's
+        narrower acceptance; one pass with every acceptance criterion is faster and safer."""
+        if spec.complexity != "multi_milestone" or len(spec.milestones) < 2:
+            return spec
+        if any(not m.files_hint for m in spec.milestones):
+            return spec  # the model did not say which files: keep its plan
+        sources = {f.replace("\\", "/").lstrip("./").lower() for m in spec.milestones for f in m.files_hint
+                   if not _TEST_FILE.search(f.replace("\\", "/"))}
+        if len(sources) > 1:
+            return spec
+        files = list(dict.fromkeys(f for m in spec.milestones for f in m.files_hint))
+        deliverables = list(dict.fromkeys(d for m in spec.milestones for d in m.deliverables))
+        acceptance = list(dict.fromkeys(a for m in spec.milestones for a in m.acceptance))
+        spec.milestones = [Milestone(1, "Implement", spec.goal_summary or spec.request,
+                                     deliverables or list(spec.deliverables), files, acceptance)]
+        spec.complexity = "single_step"
+        spec.assumptions.append(f"{len(sources) or 1} source file: built in one pass, not in milestones")
+        return spec
+
     def _enforce(self, spec: ProjectSpecification) -> ProjectSpecification:
+        spec = self._collapse_one_file_plan(spec)
         constraint = "No '# TODO' stubs, mock data or placeholder functions: every deliverable must work."
         if constraint not in spec.constraints:
             spec.constraints.insert(0, constraint)

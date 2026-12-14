@@ -48,16 +48,18 @@ class OgunConfig:
             keep_alive=_env("OGUN_KEEP_ALIVE", "30m"),
         )
 
-    def ollama_options(self, num_ctx: int, num_thread: int, temperature: float) -> dict[str, object]:
+    def ollama_options(self, num_ctx: int, num_thread: int, temperature: float,
+                       seed: int | None = None) -> dict[str, object]:
         """Deterministic option map. Key order and values stay stable across turns so
-        Ollama never reloads the model or invalidates its prefix cache."""
+        Ollama never reloads the model or invalidates its prefix cache. ``seed`` overrides the
+        fixed seed for one call, so Best-of-N candidates can differ."""
         opts: dict[str, object] = {
             "num_ctx": self.num_ctx_override or num_ctx,
             "num_thread": num_thread,
             "temperature": temperature,
             "top_p": 0.9,
             "repeat_penalty": 1.05,
-            "seed": self.seed,
+            "seed": self.seed if seed is None else seed,
         }
         opts.update(self.extra_options)
         return opts

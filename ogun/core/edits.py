@@ -1,4 +1,5 @@
-"""SEARCH/REPLACE edit engine: exact-match only, all-or-nothing, with rollback.
+"""SEARCH/REPLACE edit engine: exact match first, then a whitespace-tolerant match;
+all-or-nothing, with rollback.
 
 Lives in core because every layer that changes files uses it: the coding loop for
 user tasks and the reasoning layer for user-approved self-upgrades."""
@@ -32,6 +33,7 @@ def parse_blocks(text: str) -> list[EditBlock]:
         path = m.group("path").strip().strip("`*").strip()
         if path.startswith("#"):
             path = path.lstrip("#").strip()
+        path = _unexample(path)
         blocks.append(EditBlock(path, m.group("search"), m.group("replace")))
     return blocks
 
@@ -39,7 +41,22 @@ def parse_blocks(text: str) -> list[EditBlock]:
 _FENCE = re.compile(r"^\s*```[\w+-]*\s*$")
 _NUMBERED = re.compile(r"^\s*\d+\s*\|(?: |$)")
 _PROSE_SUFFIXES = (".md", ".markdown", ".rst", ".txt")
+# What small models write in SEARCH when they mean "empty" (new file).
+_EMPTY_MARKER = re.compile(r"^\s*[(\[<]?\s*(?:no content|empty|nothing|none|new file|file does not exist)"
+                           r"\s*[)\]>]?\.?\s*$", re.I)
 EXAMPLE_PATH = "path/to/"
+EXAMPLE_FILE = "file.py"  # the full example in prompts.SYSTEM_PROMPT
+
+
+def _unexample(path: str) -> str:
+    """'path/to/todo.py' -> 'todo.py': the model kept the example prefix but named a real file.
+    The bare example 'path/to/file.py' is left alone so the patcher can refuse it."""
+    norm = path.replace("\\", "/")
+    if norm.startswith(EXAMPLE_PATH):
+        rest = norm[len(EXAMPLE_PATH):]
+        if rest and rest != EXAMPLE_FILE:
+            return rest
+    return path
 
 
 def clean_section(text: str) -> str:
@@ -73,6 +90,66 @@ def _diagnose(path: str, content: str, search: str) -> str:
             f"{best_at + 1}-{best_at + n}:\n{excerpt}")
 
 
+def _looks_like_whole_file(search: str, replace: str) -> bool:
+    """A block for a missing file that is really a file write: REPLACE is a substantial body
+    and SEARCH is a draft of it (often the same text). A short edit aimed at a missing path is
+    more likely a mistyped path, so it stays an error."""
+    body = [ln for ln in replace.splitlines() if ln.strip()]
+    if len(body) < 3:
+        return False
+    want = [ln.strip() for ln in search.splitlines() if ln.strip()]
+    if not want:
+        return True
+    have = [ln.strip() for ln in body]
+    # How much of SEARCH reappears in REPLACE: an excerpt of the new file counts, even a short
+    # one, as long as REPLACE grows it into a whole file.
+    kept = sum(m.size for m in difflib.SequenceMatcher(None, want, have, autojunk=False).get_matching_blocks())
+    return kept / len(want) >= 0.6
+
+
+def _indent(line: str) -> str:
+    return line[: len(line) - len(line.lstrip())]
+
+
+def fuzzy_replace(content: str, search: str, replace: str) -> tuple[str | None, int]:
+    """Replace ``search`` in ``content`` ignoring leading/trailing whitespace on each line.
+
+    Small models often get indentation or trailing spaces slightly wrong while quoting
+    the right lines. Returns (new content, matches); new content is None unless the
+    match is unique. REPLACE is re-indented by the offset between the file and SEARCH."""
+    want_lines = search.splitlines()
+    while want_lines and not want_lines[0].strip():
+        want_lines.pop(0)
+    while want_lines and not want_lines[-1].strip():
+        want_lines.pop()
+    if not want_lines:
+        return None, 0
+    want = [ln.strip() for ln in want_lines]
+    have = content.splitlines(keepends=True)
+    stripped = [ln.strip() for ln in have]
+    n = len(want)
+    hits = [i for i in range(len(have) - n + 1) if stripped[i:i + n] == want]
+    if len(hits) != 1:
+        return None, len(hits)
+    i = hits[0]
+    file_ind, search_ind = _indent(have[i].rstrip("\r\n")), _indent(want_lines[0])
+    newline = "\r\n" if have[i].endswith("\r\n") else "\n"
+    out: list[str] = []
+    for ln in replace.splitlines():
+        if not ln.strip():
+            out.append("")
+        elif ln.startswith(search_ind):
+            out.append(file_ind + ln[len(search_ind):])
+        else:  # less indented than SEARCH's first line: keep the model's own indentation
+            out.append(ln)
+    while out and not out[-1]:
+        out.pop()
+    text = newline.join(out)
+    if out and have[i + n - 1].endswith("\n"):
+        text += newline
+    return "".join(have[:i]) + text + "".join(have[i + n:]), 1
+
+
 def unified_diff(path: str, before: str, after: str) -> str:
     return "".join(difflib.unified_diff(before.splitlines(keepends=True), after.splitlines(keepends=True),
                                         fromfile=f"a/{path}" if before else "/dev/null", tofile=f"b/{path}"))
@@ -103,6 +180,19 @@ class Patcher:
                 return
             folder = folder.parent
 
+    def _same_name_elsewhere(self, rel: str) -> str | None:
+        """An existing file with the same name in another folder: a likely mistyped path."""
+        name = rel.replace("\\", "/").rsplit("/", 1)[-1]
+        try:
+            for seen, path in enumerate(self.ws.iter_files()):
+                if path.name == name:
+                    return self.ws.rel(path)
+                if seen > 20_000:  # huge trees: do not stall a patch on the lookup
+                    break
+        except (OSError, WorkspaceError):
+            return None
+        return None
+
     def apply_text(self, text: str) -> PatchResult:
         blocks = parse_blocks(text)
         if not blocks:
@@ -129,6 +219,8 @@ class Patcher:
                 pending[b.path] = originals[b.path] or ""
             current = pending[b.path]
             search, replace = b.search, b.replace
+            if _EMPTY_MARKER.match(clean_section(search)) and originals[b.path] is None and not current:
+                search = ""  # "(No content)" for a file that does not exist yet
             if not clean_section(search).strip():  # create a file (a fenced empty SEARCH counts)
                 if originals[b.path] is not None and current.strip():
                     return {}, {}, (f"Empty SEARCH but {b.path} already exists and has content. "
@@ -138,7 +230,15 @@ class Patcher:
                 pending[b.path] = replace
                 continue
             if originals[b.path] is None and not current:  # missing, and no earlier block created it
-                return {}, {}, (f"{b.path} does not exist. To create it use an empty SEARCH section; "
+                # Models often put the whole new file in SEARCH (or both sections). REPLACE is
+                # what they want the file to contain, unless the path looks like a typo.
+                body = replace if b.path.lower().endswith(_PROSE_SUFFIXES) else clean_section(replace)
+                twin = self._same_name_elsewhere(b.path)
+                if _looks_like_whole_file(clean_section(search), body) and twin is None:
+                    pending[b.path] = body
+                    continue
+                hint = f" Did you mean {twin}?" if twin else ""
+                return {}, {}, (f"{b.path} does not exist.{hint} To create it use an empty SEARCH section; "
                                 "to edit a file, use a path shown in the context.")
             count = current.count(search)
             if count == 0:
@@ -147,6 +247,14 @@ class Patcher:
                     search, replace = cleaned, clean_section(replace)
                     count = current.count(search)
             if count == 0:
+                code = not b.path.lower().endswith(_PROSE_SUFFIXES)
+                fuzzy, matches = fuzzy_replace(current, clean_section(search),
+                                               clean_section(replace) if code else replace)
+                if fuzzy is not None:
+                    pending[b.path] = fuzzy
+                    continue
+                if matches > 1:
+                    return {}, {}, f"SEARCH text occurs {matches} times in {b.path}; add context lines."
                 return {}, {}, _diagnose(b.path, current, clean_section(search))
             if count > 1:
                 return {}, {}, f"SEARCH text occurs {count} times in {b.path}; add context lines."

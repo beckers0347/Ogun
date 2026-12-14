@@ -318,6 +318,7 @@ class OgunApp:
                          test_command=self.test_cmd.get().strip() or None,
                          scope=SCOPES.get(self.scope.get(), "auto"))
         if self.ctl.start(req):
+            self._streamed = False
             self.prompt.delete("1.0", "end")
             self._append(self.transcript, f"▸ {task}\n", "user")
             self._append(self.inspector, f"— {time.strftime('%H:%M:%S')}  {Path(req.repo).name}\n", "step")
@@ -472,6 +473,8 @@ class OgunApp:
             self._streamed = False
             self._reply_start = self.transcript.index("end-1c")
         if ev.step is Step.TOKEN:
+            if not self._streamed:  # first token of a reply that had no PATCHING step (direct answers)
+                self._reply_start = self.transcript.index("end-1c")
             self._streamed = True
         if ev.step is Step.RESPONSE:
             if not self._streamed:
@@ -495,7 +498,8 @@ class OgunApp:
         self._set_running(False)
         secs = time.monotonic() - self._started
         if out.attempts == 0 and not out.cancelled and out.final_response:  # answered without a coding run
-            self._append(self.transcript, out.final_response.rstrip() + "\n\n", "model")
+            if not out.streamed:  # streamed answers are already in the transcript
+                self._append(self.transcript, out.final_response.rstrip() + "\n\n", "model")
             self.status.set(out.final_response.splitlines()[-1][:160])
         elif out.cancelled:
             kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
@@ -506,6 +510,9 @@ class OgunApp:
         else:
             kept = f" • kept: {', '.join(out.files_changed)}" if out.files_changed else ""
             self.status.set(f"Failed after {out.attempts} attempt(s), {secs:.0f}s; unfinished changes rolled back{kept}")
+            reason = next((ln.strip() for ln in out.verify_output.splitlines() if ln.strip()), "verification failed")
+            self._append(self.transcript, f"✗ No change was kept: {reason[:300]}\n"
+                                          "  (details in the Verification & Critic tab)\n\n", "fail")
         if self.ctl.tool_requests:
             names = ", ".join(n.name for n in self.ctl.tool_requests)
             self.status.set(self.status.get() + f" • model asked for tool(s): {names} (Extensions → Build tool…)")
