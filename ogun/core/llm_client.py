@@ -43,16 +43,26 @@ class LLMClient:
             resp = urllib.request.urlopen(req, timeout=self.config.request_timeout_s)
         except urllib.error.URLError as exc:
             raise LLMError(f"Cannot reach local model server at {url}: {exc}") from exc
+        except (TimeoutError, OSError) as exc:  # a read timeout is not a URLError
+            raise LLMError(self._timeout_message(url, exc)) from exc
         if stream:
             return resp
-        with resp:
-            return json.loads(resp.read().decode("utf-8"))
+        try:
+            with resp:
+                return json.loads(resp.read().decode("utf-8"))
+        except (TimeoutError, OSError) as exc:
+            raise LLMError(self._timeout_message(url, exc)) from exc
+
+    def _timeout_message(self, url: str, exc: BaseException) -> str:
+        return (f"The model server at {url} stopped answering ({type(exc).__name__}: {exc}) after up to "
+                f"{self.config.request_timeout_s:.0f}s. If generation is very slow, other programs may be "
+                "using the GPU's memory; close them or set OGUN_NUM_CTX lower.")
 
     def _get(self, url: str) -> Any:
         try:
             with urllib.request.urlopen(url, timeout=10) as resp:
                 return json.loads(resp.read().decode("utf-8"))
-        except (urllib.error.URLError, ValueError) as exc:
+        except (urllib.error.URLError, ValueError, OSError) as exc:  # OSError covers read timeouts
             raise LLMError(f"Cannot reach local model server at {url}: {exc}") from exc
 
     # ---------------------------------------------------------------- models
@@ -148,6 +158,12 @@ class LLMClient:
                seed: int | None = None) -> Iterator[str]:
         url, payload = self._payload(messages, temperature, stream=True, seed=seed)
         resp = self._post(url, payload, stream=True)
+        try:
+            yield from self._read_stream(resp)
+        except (TimeoutError, OSError) as exc:
+            raise LLMError(self._timeout_message(url, exc)) from exc
+
+    def _read_stream(self, resp) -> Iterator[str]:
         with resp:
             for raw in resp:
                 line = raw.decode("utf-8").strip()

@@ -404,7 +404,8 @@ def test_critic_blocks_todo_stub_then_repair_passes(tmp_path):
 
 def test_failed_milestone_stops_and_keeps_verified_ones(tmp_path):
     llm = RoutingLLM({1: [M1], 2: [M2_BUGGY, M2_BUGGY.replace("+ factor", "- factor"),
-                                   M2_BUGGY.replace("+ factor", "+ factor + 1")]})
+                                   # side + factor + 1 would be 6 for Square(2), 3 and pass; + 2 stays wrong
+                                   M2_BUGGY.replace("+ factor", "+ factor + 2")]})
     out = CodingLoop(llm, Workspace(tmp_path), LoopConfig(stream=False)).run(REQUEST)
     assert not out.success and out.files_changed == ["shapes.py", "tests/test_shapes.py"]
     assert (tmp_path / "shapes.py").exists() and not (tmp_path / "scale.py").exists()  # M2 rolled back

@@ -59,6 +59,31 @@ TASK_INSTRUCTIONS = (
     "Callers listed in the context must keep working."
 )
 
+TESTABILITY_NOTE = """## Testability
+Ogun writes and runs tests for a new program after you write it. Put the logic in functions that take
+arguments and return results; keep input(), sys.argv handling and printing under `if __name__ == "__main__":`."""
+
+TEST_WRITER_SYSTEM = """You write pytest tests for a program that was just written for a user.
+Reply with exactly one ```python code block containing the complete test file, and nothing else."""
+
+SELF_TEST_RULES = """## Rules for the tests
+- Import from the program's module as shown (for example `from word_counter import top_words`), and use only
+  names that exist in the code shown.
+- Test every requirement in the task, and every "make sure it doesn't ..." rule with a test that would fail
+  if the rule were broken.
+- Use pytest's tmp_path for files and folders, and monkeypatch for input() or sys.argv. Never touch real user
+  folders or the network.
+- Import every module you use (string, os, pathlib, ...) and take fixtures (tmp_path, capsys, monkeypatch) as
+  test function arguments.
+- Assert exact results (lengths, counts, names, file contents), not just that no exception was raised.
+- Write one test per requirement and one per rule, at most 6 tests. Test only what the task asks for: no extra
+  requirements, and no unicode, encoding, special-character or performance cases unless the task mentions them."""
+
+TEST_REPAIR_NOTE = (
+    "A test failed. Decide which side is wrong: fix the program if it breaks a requirement, fix the test if the "
+    "test is wrong. Never weaken or delete a test that checks a requirement from the task."
+)
+
 REPAIR_INSTRUCTIONS = (
     "Your previous change failed verification. Fix it with new SEARCH/REPLACE blocks against the "
     "CURRENT file contents shown below (line numbers are for reference only; do not copy them)."
@@ -107,13 +132,22 @@ def _render(sections: Sequence[Section]) -> str:
 
 
 def task_message(task: str, files: dict[str, str], impacts: str = "", background: Sequence[Section] = (),
-                 guidance: Sequence[Section] = ()) -> str:
+                 guidance: Sequence[Section] = (), self_tests: bool = False) -> str:
     """Fixed header, then the most stable context first (project, stack, finished milestones),
     then the task, its plan and extensions, and the file contents last."""
     ctx = render_files(files)
     tail = f"\n\n## Callers and impacts\n{impacts}" if impacts else ""
-    return (f"{TASK_INSTRUCTIONS}{_render(background)}\n\n## Task\n{task}{_render(guidance)}"
+    rules = f"\n\n{TESTABILITY_NOTE}" if self_tests else ""
+    return (f"{TASK_INSTRUCTIONS}{rules}{_render(background)}\n\n## Task\n{task}{_render(guidance)}"
             f"\n\n## Files\n{ctx}{tail}")
+
+
+def test_writer_message(task: str, programs: dict[str, str], target: str, problem: str = "") -> str:
+    retry = (f"\n\nYour last reply could not be used: {problem}. Reply with one ```python code block "
+             "holding the complete test file.") if problem else ""
+    return (f"## Task the program must do\n{task}\n\n## Program\n{render_files(programs)}\n\n"
+            f"{SELF_TEST_RULES}\n\nThe tests will be saved as {target} and run with `python -m pytest` from the "
+            f"project root.{retry}")
 
 
 def answer_message(question: str, files: dict[str, str]) -> str:
@@ -125,6 +159,8 @@ def answer_message(question: str, files: dict[str, str]) -> str:
 def repair_message(task: str, files: dict[str, str], failure: str, duplicate: bool = False,
                    background: Sequence[Section] = (), guidance: Sequence[Section] = ()) -> str:
     note = f"\n\n{DUPLICATE_NOTE}" if duplicate else ""
+    if failure.lstrip().startswith("$ ") and "pytest" in failure.split("\n", 1)[0]:
+        note += f"\n\n{TEST_REPAIR_NOTE}"
     ctx = render_files(files, numbered=True)
     return (f"{REPAIR_INSTRUCTIONS}{note}{_render(background)}\n\n## Task\n{task}{_render(guidance)}\n\n"
             f"## Verification output\n```\n{failure.strip()}\n```\n\n## Current files\n{ctx}")

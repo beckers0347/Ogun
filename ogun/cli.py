@@ -254,6 +254,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         for need in loop.report.tool_requests:
             print(f"[ogun] the model asked for a tool Ogun lacks: {need.name} ({need.purpose})\n"
                   f"       build it with:  python -m ogun.cli --build-tool \"{need.purpose}\"", file=sys.stderr)
+        for note in out.notes:
+            print(f"[ogun] note: {note}", file=sys.stderr)
         status = "verified" if out.success else "FAILED"
         print(f"\n[ogun] {status} after {out.attempts} attempt(s); files: {', '.join(out.files_changed) or 'none'}",
               file=sys.stderr)

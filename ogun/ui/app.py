@@ -115,6 +115,7 @@ def text_widget(parent: tk.Widget, **kw) -> tk.Text:
     t.tag_configure("user", foreground=C["accent_hi"], font=(UI[0], UI[1], "bold"), spacing1=8, spacing3=4)
     t.tag_configure("model", foreground=C["fg"])
     t.tag_configure("marker", foreground=C["warn"])
+    t.tag_configure("warn", foreground=C["warn"])
     t.tag_configure("info", foreground=C["muted"])
     t.tag_configure("step", foreground=C["accent_hi"])
     t.tag_configure("ok", foreground=C["ok"])
@@ -513,6 +514,8 @@ class OgunApp:
             reason = next((ln.strip() for ln in out.verify_output.splitlines() if ln.strip()), "verification failed")
             self._append(self.transcript, f"✗ No change was kept: {reason[:300]}\n"
                                           "  (details in the Verification & Critic tab)\n\n", "fail")
+        for note in out.notes:
+            self._append(self.transcript, f"⚠ {note}\n", "warn")
         if self.ctl.tool_requests:
             names = ", ".join(n.name for n in self.ctl.tool_requests)
             self.status.set(self.status.get() + f" • model asked for tool(s): {names} (Extensions → Build tool…)")

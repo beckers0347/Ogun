@@ -28,12 +28,14 @@ class EditBlock:
 
 
 def parse_blocks(text: str) -> list[EditBlock]:
-    blocks = []
+    blocks: list[EditBlock] = []
     for m in _BLOCK.finditer(text):
         path = m.group("path").strip().strip("`*").strip()
         if path.startswith("#"):
             path = path.lstrip("#").strip()
         path = _unexample(path)
+        if not path and blocks:  # a second hunk written without repeating the file name
+            path = blocks[-1].path
         blocks.append(EditBlock(path, m.group("search"), m.group("replace")))
     return blocks
 
@@ -160,7 +162,14 @@ class Patcher:
         self.ws = workspace
 
     def snapshot(self, paths: list[str]) -> dict[str, str | None]:
-        return {p: (self.ws.read(p) if self.ws.exists(p) else None) for p in paths}
+        return {p: (self.ws.read(p) if self.ws.exists(p) else None) for p in paths
+                if p.strip() and not self._is_dir(p)}
+
+    def _is_dir(self, path: str) -> bool:
+        try:
+            return self.ws.resolve(path).is_dir()
+        except (ValueError, WorkspaceError, OSError):
+            return False
 
     def restore(self, snap: dict[str, str | None]) -> None:
         for rel, text in snap.items():
@@ -193,13 +202,16 @@ class Patcher:
             return None
         return None
 
-    def apply_text(self, text: str) -> PatchResult:
+    def apply_text(self, text: str, rewritable: frozenset[str] | set[str] = frozenset()) -> PatchResult:
+        """``rewritable``: files created earlier in the same task. An empty SEARCH may replace
+        such a file whole, as models do when they resend a program they just wrote."""
         blocks = parse_blocks(text)
         if not blocks:
             return PatchResult(ok=False, error="No SEARCH/REPLACE blocks found in the response.")
-        return self.apply(blocks)
+        return self.apply(blocks, rewritable)
 
-    def preview(self, blocks: list[EditBlock]) -> tuple[dict[str, str], dict[str, str | None], str]:
+    def preview(self, blocks: list[EditBlock], rewritable: frozenset[str] | set[str] = frozenset()
+                ) -> tuple[dict[str, str], dict[str, str | None], str]:
         """Compute every resulting file in memory without writing.
 
         Returns (new contents, original contents or None for new files, error). On
@@ -207,6 +219,9 @@ class Patcher:
         pending: dict[str, str] = {}
         originals: dict[str, str | None] = {}
         for b in blocks:
+            if not b.path.strip() or self._is_dir(b.path):
+                return {}, {}, ("An edit block has no file name (or names a folder). Put the file's path on the "
+                                "line right above every <<<<<<< SEARCH.")
             if b.path.replace("\\", "/").startswith(EXAMPLE_PATH):
                 return {}, {}, (f"'{b.path}' is the example path from the instructions. "
                                 "Use the real path of the file, exactly as shown in the context.")
@@ -222,7 +237,7 @@ class Patcher:
             if _EMPTY_MARKER.match(clean_section(search)) and originals[b.path] is None and not current:
                 search = ""  # "(No content)" for a file that does not exist yet
             if not clean_section(search).strip():  # create a file (a fenced empty SEARCH counts)
-                if originals[b.path] is not None and current.strip():
+                if originals[b.path] is not None and current.strip() and b.path not in rewritable:
                     return {}, {}, (f"Empty SEARCH but {b.path} already exists and has content. "
                                     "To change it, SEARCH for the exact lines to replace.")
                 if not b.path.lower().endswith(_PROSE_SUFFIXES):  # a fence is never part of a code file
@@ -261,9 +276,9 @@ class Patcher:
             pending[b.path] = current.replace(search, replace, 1)
         return pending, originals, ""
 
-    def apply(self, blocks: list[EditBlock]) -> PatchResult:
+    def apply(self, blocks: list[EditBlock], rewritable: frozenset[str] | set[str] = frozenset()) -> PatchResult:
         # Phase 1: compute every new file in memory. Nothing touches disk on error.
-        pending, originals, error = self.preview(blocks)
+        pending, originals, error = self.preview(blocks, rewritable)
         if error:
             return PatchResult(ok=False, error=error)
 

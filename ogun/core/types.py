@@ -72,3 +72,4 @@ class CodingOutcome:
     history: list[str] = field(default_factory=list)
     cancelled: bool = False
     streamed: bool = False  # final_response was already shown token by token
+    notes: list[str] = field(default_factory=list)  # caveats the user must see (e.g. no behavior tests)

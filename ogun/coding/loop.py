@@ -21,14 +21,17 @@ from __future__ import annotations
 
 import ast
 import hashlib
+import importlib.util
 import inspect
 import re
 import shlex
 import shutil
 import sys
+import tempfile
 import threading
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from ogun.core.edits import Patcher, parse_blocks, unified_diff
 from ogun.core.llm_client import ChatModel
@@ -56,6 +59,10 @@ _PATHLIKE = re.compile(r"[\w./\\-]+\.\w{1,6}")
 _EXT_REF = re.compile(r"\b(plugin|mcp):([A-Za-z0-9_.-]+)")
 _PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|errors?)\b")
 RUFF_GATE = "E9,F63,F7,F82"
+# Model-written tests run in a throwaway copy of the workspace. Above these sizes only the Python
+# sources are copied, so a large repository does not stall every attempt.
+SANDBOX_MAX_FILES = 3000
+SANDBOX_MAX_BYTES = 200 * 1024 * 1024
 
 
 def split_command(cmd: str) -> list[str]:
@@ -92,6 +99,7 @@ class VerifyReport:
     tests_ok: bool | None = None
     tests_passed: int | None = None
     tests_total: int | None = None
+    needs_tests: bool = False       # a new program passed static checks but has no tests yet
 
 
 @dataclass
@@ -110,7 +118,8 @@ class LoopConfig:
     plan_with_model: str = "milestones"  # "never" | "milestones" | "always"
     critic_gate: bool = True        # block TODO stubs, empty functions, unrequested deletions
     critic_with_model: bool = False  # extra model review (advisory warnings only)
-    auto_tests: bool = True         # milestones: run the test files they create
+    auto_tests: bool = True         # run the test files a reply creates (in a sandbox copy)
+    self_test: bool = True          # a new program must ship pytest tests that pass before it is accepted
     max_tool_rounds: int = 2
     repo_map_tokens: int = 500
 
@@ -169,6 +178,7 @@ class RunReport:
     skills: list[str] = field(default_factory=list)
     tools_called: list[str] = field(default_factory=list)
     tool_requests: list[ToolNeed] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)  # caveats for the user, e.g. untested programs
 
 
 @dataclass
@@ -185,6 +195,7 @@ class _Stage:
     test_files: Callable[[list[str]], list[str]] | None = None
     initial_failure: str = ""
     label: str = ""
+    tests_written: str = ""  # test file Ogun had written for this stage's new program
 
 
 # ======================================================================== loop
@@ -255,7 +266,13 @@ class CodingLoop:
                 context[rel] = self.ws.read(rel)[: self.cfg.max_file_chars]
 
     # ---------------------------------------------------------------- verify
-    def verify(self, changed: Sequence[str], attempt: int = 0, test_files: Sequence[str] = ()) -> VerifyReport:
+    def self_tests_required(self) -> bool:
+        """Self-tests apply when the user gave no test command and pytest can run here."""
+        return (self.cfg.self_test and self.cfg.auto_tests and not self.cfg.test_command
+                and importlib.util.find_spec("pytest") is not None)
+
+    def verify(self, changed: Sequence[str], attempt: int = 0, test_files: Sequence[str] = (),
+               new_programs: Sequence[str] = ()) -> VerifyReport:
         py_files = [f for f in changed if f.endswith(".py") and self._safe_exists(f)]
         self._emit(Step.VERIFYING, f"verifying {len(changed)} file(s)", attempt, None, files=list(changed))
 
@@ -292,10 +309,14 @@ class CodingLoop:
                 self._emit(Step.LINT, "ruff not installed: lint skipped", attempt, None)
 
         command, args = self._test_command(test_files)
+        if not args and new_programs and self.self_tests_required():
+            return VerifyReport(False, "no tests yet", list(new_programs), lint_ok=lint_ok, needs_tests=True)
         if args:
             self._check_cancel()
-            self._emit(Step.TEST, f"running: {command}", attempt, None)
-            res = self.ws.run(args, timeout=self.cfg.test_timeout)
+            sandboxed = not self.cfg.test_command  # the user's own command runs where they said
+            where = " (sandbox copy)" if sandboxed else ""
+            self._emit(Step.TEST, f"running: {command}{where}", attempt, None)
+            res = self._run_tests(args, sandboxed)
             passed, total = pytest_counts(res.output)
             self._emit(Step.TEST, f"tests {'passed' if res.ok else 'FAILED'} in {res.duration_s:.1f}s",
                        attempt, res.ok, output=res.output, passed=passed, total=total)
@@ -305,6 +326,83 @@ class CodingLoop:
             return VerifyReport(True, "all checks passed", lint_ok=lint_ok, tests_ok=True, tests_passed=passed,
                                 tests_total=total)
         return VerifyReport(True, "all checks passed", lint_ok=lint_ok)
+
+    def _write_tests(self, stage: _Stage, programs: list[str], attempt: int,
+                     snapshot: dict[str, str | None], before: dict[str, str | None]) -> str | None:
+        """Ask for tests in a separate, focused call. Writing a program and its tests in one
+        reply is too much for small models; one job per call is not. Returns the test path."""
+        target = f"tests/test_{programs[0].rsplit('/', 1)[-1][:-3]}.py"
+        if stage.tests_written and self._safe_exists(stage.tests_written):
+            return stage.tests_written  # one test file per stage: every candidate is judged by the same tests
+        files = fit_files({p: self.ws.read(p) for p in programs}, max(self.budget.chars // 2, 2000))
+        problem = ""
+        for _ in range(2):
+            self._check_cancel()
+            self._emit(Step.TEST, f"writing tests for {', '.join(programs)}", attempt, None)
+            messages = [Message("system", prompts.TEST_WRITER_SYSTEM),
+                        Message("user", prompts.test_writer_message(stage.task, files, target, problem))]
+            reply = self._ask(messages, 0.2, attempt)
+            self._emit(Step.RESPONSE, "test file reply", attempt, text=reply, blocks=0)
+            path, code, problem = extract_tests(reply, target)
+            if code:
+                problem = self._lint_text(path, code)
+                if problem:  # an undefined name in a test is the writer's mistake, not the program's
+                    self._emit(Step.PATCH_FAILED, "test file not usable: lint failed", attempt, False, output=problem)
+                    continue
+                if path not in snapshot:  # a failed stage rolls the test file back too
+                    snapshot.update(self.patcher.snapshot([path]))
+                before.pop(path, None)    # but trying the next candidate does not
+                self.ws.write(path, code)
+                stage.tests_written = path
+                self._emit(Step.PATCH, f"wrote {path}", attempt, True, files=[path], created=[path],
+                           diffs={path: unified_diff(path, "", code)})
+                return path
+            self._emit(Step.PATCH_FAILED, f"test file not usable: {problem}", attempt, False)
+        return None
+
+    def _lint_text(self, path: str, code: str) -> str:
+        """Ruff's gate on a test file before it is saved; '' when clean or ruff is missing."""
+        if not (self.cfg.use_ruff and shutil.which("ruff")):
+            return ""
+        with tempfile.TemporaryDirectory(prefix="ogun-lint-") as tmp:
+            f = Path(tmp, path.rsplit("/", 1)[-1])
+            f.write_text(code, encoding="utf-8")
+            res = Workspace(tmp).run(["ruff", "check", "--no-cache", "--select", RUFF_GATE,
+                                      "--output-format", "concise", f.name])
+        if res.ok:
+            return ""
+        return "it fails lint: " + "; ".join(ln.split(": ", 1)[-1] for ln in res.output.splitlines()
+                                             if ": " in ln and "Found" not in ln)[:400]
+
+    def _run_tests(self, args: list[str], sandboxed: bool):
+        """Run tests. Model-written tests run in a temporary copy of the workspace, so a test
+        (or the program it calls) that renames, deletes or writes files cannot touch the
+        user's real folder. This is a copy, not an OS sandbox: absolute paths still reach disk."""
+        if not sandboxed:
+            return self.ws.run(args, timeout=self.cfg.test_timeout)
+        with tempfile.TemporaryDirectory(prefix="ogun-tests-") as tmp:
+            root = Path(tmp) / self.ws.root.name
+            self._copy_to_sandbox(root)
+            return Workspace(root, self.ws.excludes).run(args, timeout=self.cfg.test_timeout)
+
+    def _copy_to_sandbox(self, dest: Path) -> None:
+        files, total = [], 0
+        for path in self.ws.iter_files():
+            files.append(path)
+            try:
+                total += path.stat().st_size
+            except OSError:
+                continue
+            if len(files) > SANDBOX_MAX_FILES or total > SANDBOX_MAX_BYTES:
+                files = list(self.ws.iter_files((".py",)))  # too big: sources only
+                break
+        for path in files:
+            target = dest / self.ws.rel(path)
+            target.parent.mkdir(parents=True, exist_ok=True)
+            try:
+                shutil.copy2(path, target)
+            except OSError:
+                continue
 
     def _test_command(self, test_files: Sequence[str]) -> tuple[str, list[str]]:
         if self.cfg.test_command:
@@ -392,7 +490,8 @@ class CodingLoop:
         if repair:
             user = prompts.repair_message(stage.task, fitted, failure_text, duplicate, background, guidance)
         else:
-            user = prompts.task_message(stage.task, fitted, impacts, background, guidance)
+            user = prompts.task_message(stage.task, fitted, impacts, background, guidance,
+                                        self_tests=self.self_tests_required())
         return [Message("system", prompts.SYSTEM_PROMPT), Message("user", user)]
 
     # ----------------------------------------------------------------- stage
@@ -427,14 +526,16 @@ class CodingLoop:
         paths: list[str] = []
         for b in blocks:
             try:
-                self.ws.resolve(b.path)
+                if not b.path.strip() or self.ws.resolve(b.path).is_dir():
+                    continue  # no file name: the patcher reports it
             except ValueError:  # outside the workspace: the patcher reports it
                 continue
             paths.append(b.path)
             if b.path not in snapshot:
                 snapshot.update(self.patcher.snapshot([b.path]))
         before = self.patcher.snapshot(list(dict.fromkeys(paths)))
-        patch = self.patcher.apply_text(reply)
+        created_here = {p for p, text in snapshot.items() if text is None}  # did not exist before this stage
+        patch = self.patcher.apply_text(reply, created_here)
         trial.patch = patch
         if not patch.ok:
             trial.failure = f"Patch could not be applied:\n{patch.error}"
@@ -450,8 +551,27 @@ class CodingLoop:
                    files=patch.files, created=patch.created, diffs=patch.diffs, candidate=cid)
         try:
             changed = [p for p in snapshot if self._safe_exists(p)]
-            tests = stage.test_files(changed) if stage.test_files else []
-            report = self.verify(patch.files, attempt, tests)
+            tests = stage.test_files(changed) if stage.test_files else [f for f in changed if is_test_file(f)]
+            # A brand-new program (no Python file it touches existed before this task) must prove itself
+            # with tests. A helper added while editing existing code is judged by that code's own tests.
+            edited_existing = any(f.endswith(".py") and snapshot.get(f) is not None for f in patch.files)
+            new_programs = [] if edited_existing else sorted(
+                f for f, before_text in snapshot.items()
+                if before_text is None and f.endswith(".py") and not is_test_file(f) and self._safe_exists(f))
+            report = self.verify(patch.files, attempt, tests, new_programs)
+            if report.needs_tests:
+                target = self._write_tests(stage, new_programs, attempt, snapshot, before)
+                if target:
+                    patch.files.append(target)
+                    patch.created.append(target)
+                    report = self.verify([*patch.files], attempt, [*tests, target])
+                else:
+                    note = (f"{', '.join(new_programs)}: passed syntax and lint only; Ogun could not get "
+                            "tests written, so its behavior was not checked")
+                    self._emit(Step.TEST, note, attempt, None)
+                    if note not in self.report.notes:
+                        self.report.notes.append(note)
+                    report = VerifyReport(True, "all checks passed (static only)", lint_ok=report.lint_ok)
             trial.report = report
             if not report.ok:
                 trial.failure = report.output
@@ -514,7 +634,8 @@ class CodingLoop:
                 best = trials[0] if n == 1 else self._select(trials, stage.plan, attempt)
                 response = best.response
                 if n > 1 and best.patch is not None and best.patch.ok:
-                    self.patcher.apply_text(best.response)  # candidates were undone; re-apply the winner
+                    # candidates were undone; re-apply the winner
+                    self.patcher.apply_text(best.response, {p for p, t in snapshot.items() if t is None})
                 if best.patch is not None and best.patch.ok:
                     touched.extend(f for f in best.patch.files if f not in touched)
                 if best.ok:
@@ -698,8 +819,11 @@ class CodingLoop:
             history.append("rolled back all changes")
         msg = (f"verified after {result.attempts} attempt(s)" if result.success
                else f"failed after {result.attempts} attempt(s)")
+        if result.success and self.report.notes:
+            msg += " (static checks only for some files)"
         self._emit(Step.COMPLETED, msg, result.attempts, result.success)
-        return CodingOutcome(result.success, result.attempts, result.files, result.failure, result.response, history)
+        return CodingOutcome(result.success, result.attempts, result.files, result.failure, result.response, history,
+                             notes=list(self.report.notes))
 
     # ----------------------------------------------------------- milestones
     def _run_milestones(self, task: str, spec: ProjectSpecification, skills: list,
@@ -760,14 +884,16 @@ class CodingLoop:
             if not result.success:
                 note = " (earlier milestones kept)" if index > 1 else ""
                 self._emit(Step.COMPLETED, f"stopped at milestone {index}/{total}{note}", attempts, False)
-                return CodingOutcome(False, attempts, all_files, result.failure, last_response, history)
+                return CodingOutcome(False, attempts, all_files, result.failure, last_response, history,
+                                     notes=list(self.report.notes))
 
         ok, failure, extra = self._integration(spec, all_files, project, stack)
         attempts += extra
         history.append("integration: " + ("passed" if ok else "FAILED"))
         self._emit(Step.COMPLETED, f"{total} milestone(s) built and verified" if ok else "integration failed",
                    attempts, ok, files=all_files)
-        return CodingOutcome(ok, attempts, all_files, "all checks passed" if ok else failure, last_response, history)
+        return CodingOutcome(ok, attempts, all_files, "all checks passed" if ok else failure, last_response, history,
+                             notes=list(self.report.notes))
 
     def _integration(self, spec: ProjectSpecification, files: list[str], project: str,
                      stack: str) -> tuple[bool, str, int]:
@@ -805,6 +931,31 @@ class CodingLoop:
 
 
 # ===================================================================== helpers
+_FENCED = re.compile(r"```[ \t]*(?:python|py)?[ \t]*\n(.*?)```", re.S | re.I)
+
+
+def extract_tests(reply: str, default_path: str) -> tuple[str, str, str]:
+    """(path, code, problem) from a test-writer reply. Accepts an edit block for a test file,
+    a fenced code block, or a bare file. ``code`` is empty when nothing usable was found."""
+    path, candidates = default_path, []
+    for b in parse_blocks(reply):
+        if is_test_file(b.path):
+            path = b.path.replace("\\", "/")
+            candidates.append(b.replace)
+    candidates += _FENCED.findall(reply)
+    candidates.append(reply)
+    for code in candidates:
+        code = code.strip("\n") + "\n"
+        if "def test_" not in code:
+            continue
+        try:
+            ast.parse(code)
+        except SyntaxError as exc:
+            return path, "", f"the test code has a syntax error on line {exc.lineno}: {exc.msg}"
+        return path, code, ""
+    return path, "", "no pytest test functions (def test_...) were found"
+
+
 def _sampling(fn: Callable, temperature: float, seed: int | None) -> dict:
     """Keyword arguments for chat()/stream(). ``seed`` is passed only to models that accept
     it, so simple ChatModel implementations (and test fakes) keep working."""
