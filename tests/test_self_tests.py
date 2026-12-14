@@ -24,15 +24,20 @@ from ogun.core.workspace import Workspace
 class RoutingLLM:
     """Coder replies and test-writer replies come from separate queues, by system prompt."""
 
-    def __init__(self, coder, writer=()):
-        self.coder, self.writer = list(coder), list(writer)
+    def __init__(self, coder, writer=(), judge=()):
+        self.coder, self.writer, self.judge = list(coder), list(writer), list(judge)
         self.calls = []
 
     def chat(self, messages, temperature=0.2):
         self.calls.append(list(messages))
         if messages[0].content == prompts.TEST_WRITER_SYSTEM:
             return self.writer.pop(0)
+        if messages[0].content == prompts.TEST_JUDGE_SYSTEM:  # default: the test is right
+            return self.judge.pop(0) if self.judge else "VERDICT: CODE_WRONG"
         return self.coder.pop(0)
+
+    def judge_calls(self):
+        return [c for c in self.calls if c[0].content == prompts.TEST_JUDGE_SYSTEM]
 
     def writer_calls(self):
         return [c for c in self.calls if c[0].content == prompts.TEST_WRITER_SYSTEM]
@@ -177,7 +182,8 @@ def test_writer_tests_that_fail_lint_are_rewritten_not_sent_to_the_coder(tmp_pat
     import shutil
     if not shutil.which("ruff"):
         pytest.skip("ruff not installed")
-    sloppy = "from pw import make\n\n\ndef test_letters():\n    assert set(make(8)) <= set(string.ascii_letters)\n"
+    # (a plain standard import such as `string` is now added automatically; an unknown name is not)
+    sloppy = "from pw import make\n\n\ndef test_letters():\n    assert set(make(8)) <= set(ALLOWED_CHARS)\n"
     llm = RoutingLLM([new("pw.py", GOOD)], [fenced(sloppy), fenced(TEST)])
     out = CodingLoop(llm, Workspace(tmp_path), LoopConfig(mode="single")).run(TASK)
     assert out.success and out.attempts == 1 and len(llm.writer_calls()) == 2
@@ -204,3 +210,158 @@ def test_block_with_no_file_name_at_all_is_a_clear_error(tmp_path):
     from ogun.core.edits import Patcher
     res = Patcher(Workspace(tmp_path)).apply_text("\n<<<<<<< SEARCH\n=======\nx = 1\n>>>>>>> REPLACE\n")
     assert not res.ok and "no file name" in res.error
+
+
+# ------------------------------------------------ wrong tests from the writer
+# Benchmark run: 4 of 7 failures were correct programs failed by wrong Ogun-written tests
+# (mean of 165, 180, 175 "is" 176.67; (2,4) and (5,7) "merge").
+MEAN = "def mean(xs):\n    return sum(xs) / len(xs)\n"
+MEAN_TASK = "Create stats.py with mean(xs) returning the arithmetic mean of a list of numbers."
+GOOD_T = "from stats import mean\n\n\ndef test_simple():\n    assert mean([1, 2, 3]) == 2\n"
+WRONG_T = "\n\ndef test_heights():\n    assert mean([165, 180, 175]) == 176.66666666666666\n"
+
+
+def test_judge_removes_a_wrong_test_and_keeps_the_correct_program(tmp_path):
+    llm = RoutingLLM([new("stats.py", MEAN)], [fenced(GOOD_T + WRONG_T)],
+                     ["165 + 180 + 175 = 520, / 3 = 173.33.\nVERDICT: TEST_WRONG"])
+    out = loop(Workspace(tmp_path), llm).run(MEAN_TASK)
+    assert out.success and out.attempts == 1
+    assert any("test_heights" in n for n in out.notes)
+    kept = (tmp_path / "tests" / "test_stats.py").read_text(encoding="utf-8")
+    assert "def test_simple" in kept and "test_heights" not in kept
+    judged = llm.judge_calls()[0][1].content
+    assert MEAN_TASK in judged and "176.66" in judged and "def test_heights" in judged
+
+
+def test_a_test_judged_right_still_drives_a_repair_and_is_judged_once(tmp_path):
+    fix = "pw.py\n<<<<<<< SEARCH\n" + BUGGY + "=======\n" + GOOD + ">>>>>>> REPLACE\n"
+    llm = RoutingLLM([new("pw.py", BUGGY), fix], [fenced(TEST)])
+    out = loop(Workspace(tmp_path), llm).run(TASK)
+    assert out.success and out.attempts == 2 and len(llm.judge_calls()) == 1 and not out.notes
+
+
+def test_every_test_judged_wrong_keeps_the_program_with_a_static_only_note(tmp_path):
+    llm = RoutingLLM([new("stats.py", MEAN)], [fenced("from stats import mean" + WRONG_T)],
+                     ["VERDICT: TEST_WRONG"])
+    out = loop(Workspace(tmp_path), llm).run(MEAN_TASK)
+    assert out.success and any("syntax and lint only" in n for n in out.notes)
+
+
+def test_writer_gets_the_task_as_numbered_requirements():
+    reqs = prompts.task_requirements("Create topk.py with top_k_words(text, k). Words are case-insensitive. "
+                                     "Ties are broken alphabetically.")
+    assert reqs == ["Create topk.py with top_k_words(text, k).", "Words are case-insensitive.",
+                    "Ties are broken alphabetically."]
+    msg = prompts.test_writer_message("Make t.py. Ties are broken alphabetically.", {"t.py": "x = 1\n"}, "tests/test_t.py")
+    assert "2. Ties are broken alphabetically." in msg
+
+
+def test_remove_functions_keeps_the_rest():
+    from ogun.coding.loop import remove_functions, test_functions
+    src = "import pytest\n\n\n@pytest.mark.slow\ndef test_a():\n    pass\n\n\ndef test_b():\n    pass\n"
+    f = test_functions(src)
+    assert f["test_a"][:2] == (4, 6)
+    assert remove_functions(src, [f["test_a"][:2]]) == "import pytest\n\n\ndef test_b():\n    pass\n"
+
+
+def test_cli_survives_characters_outside_the_console_code_page(tmp_path):
+    # Benchmark run on qwen3.5: '≤', '✓', '→' in streamed text crashed the CLI with cp1252 output.
+    import subprocess
+    code = ("import io, sys; sys.stdout = io.TextIOWrapper(io.BytesIO(), encoding='cp1252'); "
+            "from ogun.cli import _safe_streams; _safe_streams(); sys.stdout.write('a ≤ b ✓ →'); "
+            "sys.stdout.flush(); print('ok', file=sys.stderr)")
+    res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True)
+    assert res.returncode == 0 and "ok" in res.stderr
+
+
+# ------------------------------------------------------- requirement check
+BANK = ("class Account:\n    def __init__(self):\n        self.balance = 10\n\n"
+        "    def withdraw(self, amount):\n        self.balance -= amount\n        return self.balance\n")
+BANK_TASK = ("bank.py: make withdraw raise ValueError for amounts that are not positive. "
+             "Make withdraw raise ValueError instead of letting the balance go below zero.")
+HALF = BANK.replace("        self.balance -= amount\n",
+                    "        if amount <= 0:\n            raise ValueError('amount')\n        self.balance -= amount\n")
+FULL = HALF.replace("        self.balance -= amount\n",
+                    "        if amount > self.balance:\n            raise ValueError('overdraft')\n        self.balance -= amount\n")
+
+
+def edit(path, a, b):
+    return f"{path}\n<<<<<<< SEARCH\n{a}=======\n{b}>>>>>>> REPLACE\n"
+
+
+class CheckLLM(RoutingLLM):
+    def __init__(self, coder, checks):
+        super().__init__(coder)
+        self.checks = list(checks)
+
+    def chat(self, messages, temperature=0.2):
+        if messages[0].content == prompts.REQUIREMENT_CHECK_SYSTEM:
+            self.calls.append(list(messages))
+            return self.checks.pop(0)
+        return super().chat(messages, temperature)
+
+
+def test_requirement_check_sends_a_missed_rule_back_for_repair(tmp_path):
+    ws = Workspace(tmp_path)
+    (tmp_path / "bank.py").write_text(BANK, encoding="utf-8")
+    llm = CheckLLM([edit("bank.py", BANK, HALF), edit("bank.py", HALF, FULL)],
+                   ["1. MET\n2. NOT MET: withdraw(50) leaves balance -40"])
+    out = loop(ws, llm, requirement_check=True).run(BANK_TASK)
+    assert out.success and out.attempts == 2 and ws.read("bank.py") == FULL
+    repair = [c for c in llm.calls if c[0].content == prompts.SYSTEM_PROMPT][1][1].content
+    assert "withdraw(50) leaves balance -40" in repair
+    assert len([c for c in llm.calls if c[0].content == prompts.REQUIREMENT_CHECK_SYSTEM]) == 1  # once per stage
+
+
+def test_failed_requirement_repair_keeps_the_version_that_passed(tmp_path):
+    ws = Workspace(tmp_path)
+    (tmp_path / "bank.py").write_text(BANK, encoding="utf-8")
+    broken = edit("bank.py", HALF, HALF.replace("    def withdraw", "    def withdraw(self amount):\n    def x"))
+    llm = CheckLLM([edit("bank.py", BANK, HALF), broken, "no blocks"], ["2. NOT MET: overdraft allowed"])
+    out = loop(ws, llm, requirement_check=True).run(BANK_TASK)
+    assert out.success and ws.read("bank.py") == HALF
+    assert any("overdraft allowed" in n for n in out.notes)
+
+
+def test_all_met_accepts_on_the_first_attempt(tmp_path):
+    ws = Workspace(tmp_path)
+    (tmp_path / "bank.py").write_text(BANK, encoding="utf-8")
+    llm = CheckLLM([edit("bank.py", BANK, FULL)], ["1. MET\n2. MET"])
+    out = loop(ws, llm, requirement_check=True).run(BANK_TASK)
+    assert out.success and out.attempts == 1 and not out.notes
+
+
+def test_example_path_in_a_repair_means_the_one_file_being_worked_on(tmp_path):
+    ws = Workspace(tmp_path)
+    (tmp_path / "bank.py").write_text(BANK, encoding="utf-8")
+    llm = RoutingLLM([edit("path/to/file.py", BANK, FULL)])
+    out = loop(ws, llm, self_test=False).run("Fix bank.py. " + BANK_TASK)
+    assert out.success and ws.read("bank.py") == FULL
+
+
+def test_writer_is_told_to_run_the_command_line_part():
+    # Sample run: temp.py's functions passed their tests, but `python temp.py 100 C` crashed every time.
+    assert "subprocess.run([sys.executable, str(PROGRAM)" in prompts.SELF_TEST_RULES
+    assert "never from the current folder" in prompts.SELF_TEST_RULES
+    assert "the program is temp.py" in prompts.test_writer_message("t", {"temp.py": "x"}, "tests/test_temp.py")
+
+
+def test_a_broken_code_block_does_not_hide_a_good_one():
+    reply = "```python\ndef test_x(:\n```\nFixed:\n```python\n" + TEST + "```\n"
+    assert extract_tests(reply, "tests/test_pw.py") == ("tests/test_pw.py", TEST, "")
+
+
+# ------------------------------------------- degenerate test-writer replies
+def test_truncated_looping_reply_keeps_one_copy_of_each_complete_test():
+    # Sample run: qwen3.5 repeated two tests 85 times each until the context ran out (51 KB, no closing fence).
+    one = "def test_a():\n    assert sys.maxsize > 0\n\n\n"
+    two = "def test_b():\n    assert Path('.').exists()\n\n\n"
+    reply = "```python\n" + one + two + (one + two) * 40 + "def test_a():\n    assert sys."
+    path, code, problem = extract_tests(reply, "tests/test_x.py")
+    assert problem == "" and code.count("def test_a") == 1 and code.count("def test_b") == 1
+    assert code.startswith("from pathlib import Path\nimport sys\n")
+
+
+def test_missing_imports_are_not_added_when_the_name_is_bound():
+    code = "import sys as s\nPath = 1\n\n\ndef test_x(tmp_path):\n    assert Path and s and tmp_path\n"
+    assert extract_tests("```python\n" + code + "```", "t.py")[1] == code

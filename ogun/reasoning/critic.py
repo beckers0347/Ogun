@@ -53,6 +53,7 @@ class FileDiff:
     removed: list[tuple[int, str]] = field(default_factory=list)  # (old line no, text)
     new_file: bool = False
     deleted_file: bool = False
+    context: dict[int, str] = field(default_factory=dict)  # unchanged lines shown: new line no -> text
 
 
 _HUNK = re.compile(r"^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@")
@@ -88,6 +89,7 @@ def parse_unified_diff(diff: str) -> list[FileDiff]:
             cur.removed.append((old_no, line[1:]))
             old_no += 1
         elif line.startswith(" ") or line == "":
+            cur.context[new_no] = line[1:]
             old_no += 1
             new_no += 1
     return files
@@ -112,16 +114,29 @@ def _added_functions(fd: FileDiff) -> list[tuple[str, int, list[str]]]:
         while j < len(lines) and not text.rstrip().endswith(":") and lines[j][0] == lines[j - 1][0] + 1:
             text = lines[j][1]
             j += 1
+        dedented = False
         while j < len(lines) and lines[j][0] == lines[j - 1][0] + 1:
             stripped = lines[j][1].strip()
             line_indent = len(lines[j][1]) - len(lines[j][1].lstrip())
             if stripped and line_indent <= indent:
+                dedented = True
                 break
             if stripped and not stripped.startswith("#"):
                 body.append(stripped)
             j += 1
+        if not dedented and _body_continues_unchanged(fd, lines[j - 1][0], indent):
+            continue  # e.g. a renamed def: its body is unchanged, so the added lines do not show it
         out.append((m.group(2), no, body))
     return out
+
+
+def _body_continues_unchanged(fd: FileDiff, last_added: int, indent: int) -> bool:
+    """True when the unchanged line right after the added run is still inside the function."""
+    nxt = fd.context.get(last_added + 1)
+    while nxt is not None and not nxt.strip():  # blank lines say nothing; look past them
+        last_added += 1
+        nxt = fd.context.get(last_added + 1)
+    return nxt is not None and len(nxt) - len(nxt.lstrip()) > indent
 
 
 def _strip_docstring(body: list[str]) -> list[str]:

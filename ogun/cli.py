@@ -230,7 +230,7 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     ws = Workspace(args.repo)
     loop = CodingLoop(
         client, ws,
-        LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd,
+        LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd, requirement_check=client.reasons(),
                    rollback_on_failure=not args.keep_failed, num_ctx=prof.num_ctx,
                    candidates=args.candidates or default_n(prof), mode=args.scope),
         on_event=print_event,
@@ -281,7 +281,24 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
             loop.ext.shutdown()  # stop any MCP servers a task started
 
 
+def _safe_streams() -> None:
+    """Model text can hold any character (≤, ✓, →). Redirected to a file or pipe on Windows,
+    stdout is cp1252 and one such character used to crash the whole run."""
+    for stream in (sys.stdout, sys.stderr):
+        reconfigure = getattr(stream, "reconfigure", None)
+        if reconfigure is None:
+            continue
+        try:
+            if stream.isatty():
+                reconfigure(errors="replace")
+            else:
+                reconfigure(encoding="utf-8", errors="replace")
+        except (ValueError, OSError):
+            pass
+
+
 def main(argv: list[str] | None = None) -> int:
+    _safe_streams()
     args = build_parser().parse_args(argv)
     cfg = OgunConfig.from_env()
     if args.model:

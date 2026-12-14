@@ -14,7 +14,9 @@ from .types import HardwareProfile
 TIER_MODELS: dict[int, tuple[str, ...]] = {
     1: ("qwen3-coder:3b", "qwen2.5-coder:3b"),
     2: ("qwen3-coder:7b", "qwen2.5-coder:7b"),
-    3: ("qwen3-coder:30b-a3b", "qwen3-coder:14b", "qwen3-coder:30b", "qwen2.5-coder:14b"),
+    # qwen3.5:9b reasons before answering: on a 27-task benchmark it solved 21-23 tasks against
+    # 18-20 for qwen2.5-coder:14b on the same 12 GB card, at about 5x the time per task.
+    3: ("qwen3-coder:30b-a3b", "qwen3-coder:14b", "qwen3-coder:30b", "qwen3.5:9b", "qwen2.5-coder:14b"),
 }
 TIER_CTX: dict[int, int] = {1: 4096, 2: 8192, 3: 16384}
 

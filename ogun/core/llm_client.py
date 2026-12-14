@@ -97,6 +97,18 @@ class LLMClient:
         self._model = chosen or self.profile.preferred_model
         return self._model
 
+    def reasons(self) -> bool:
+        """True when the model thinks before it answers (Ollama capability 'thinking').
+        Reviews by a model that does not reason were wrong often enough to break correct
+        code in benchmark runs, so those reviews are only turned on for reasoning models."""
+        if self.config.backend != "ollama":
+            return False
+        try:
+            show = self._post(self.config.ollama_url.rstrip("/") + "/api/show", {"model": self.model}, stream=False)
+        except (LLMError, ValueError, OSError):
+            return False
+        return "thinking" in (show.get("capabilities") or [])
+
     # ---------------------------------------------------------------- context
     def fit_context(self) -> HardwareProfile:
         """Shrink num_ctx so the model stays in free VRAM, and return the profile to use.

@@ -97,3 +97,14 @@ def _blk(path):
 ])
 def test_example_prefix_is_dropped_from_real_file_names(given, expected):
     assert parse_blocks(_blk(given))[0].path == expected
+
+
+def test_reasons_reads_the_thinking_capability(monkeypatch):
+    from ogun.core.config import OgunConfig
+    from ogun.core.hardware import build_profile
+    from ogun.core.llm_client import LLMClient
+    client = LLMClient(OgunConfig(), build_profile(12, 32, 12, "RTX"), model="m")
+    monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion", "thinking"]})
+    assert client.reasons()
+    monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion", "insert"]})
+    assert not client.reasons()

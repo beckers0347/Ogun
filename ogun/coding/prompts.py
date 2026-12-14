@@ -7,6 +7,7 @@ the longest possible prefix identical between turns, so Ollama's KV cache stays 
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 
 SYSTEM_PROMPT = """You are Ogun, a senior software engineer running locally on the user's machine.
@@ -76,7 +77,12 @@ SELF_TEST_RULES = """## Rules for the tests
 - Import every module you use (string, os, pathlib, ...) and take fixtures (tmp_path, capsys, monkeypatch) as
   test function arguments.
 - Assert exact results (lengths, counts, names, file contents), not just that no exception was raised.
-- Write one test per requirement and one per rule, at most 6 tests. Test only what the task asks for: no extra
+- If the program has a command-line part (`if __name__ == "__main__":`), add one test that runs it the way the
+  task describes and checks the printed output and the exit code. Functions passing is not enough: the
+  command line is what the user runs. Locate the program from the test file, never from the current folder:
+  PROGRAM = Path(__file__).resolve().parents[1] / "<program>.py"   (the test lives in tests/)
+  result = subprocess.run([sys.executable, str(PROGRAM), ...], capture_output=True, text=True)
+- Write one test per requirement and one per rule, at most 7 tests. Test only what the task asks for: no extra
   requirements, and no unicode, encoding, special-character or performance cases unless the task mentions them."""
 
 TEST_REPAIR_NOTE = (
@@ -142,12 +148,54 @@ def task_message(task: str, files: dict[str, str], impacts: str = "", background
             f"\n\n## Files\n{ctx}{tail}")
 
 
+_SENTENCE = re.compile(r"(?<=[.!?])\s+(?=[A-Z(\"'])")
+
+
+def task_requirements(task: str) -> list[str]:
+    """The task's sentences, one requirement each, so every stated rule gets its own test."""
+    return [s.strip() for s in _SENTENCE.split(" ".join(task.split())) if len(s.strip()) > 3]
+
+
 def test_writer_message(task: str, programs: dict[str, str], target: str, problem: str = "") -> str:
     retry = (f"\n\nYour last reply could not be used: {problem}. Reply with one ```python code block "
              "holding the complete test file.") if problem else ""
-    return (f"## Task the program must do\n{task}\n\n## Program\n{render_files(programs)}\n\n"
-            f"{SELF_TEST_RULES}\n\nThe tests will be saved as {target} and run with `python -m pytest` from the "
-            f"project root.{retry}")
+    reqs = "\n".join(f"{i}. {r}" for i, r in enumerate(task_requirements(task), 1))
+    return (f"## Task the program must do\n{task}\n\n## Requirements (write at least one test for each)\n{reqs}"
+            f"\n\n## Program\n{render_files(programs)}\n\n{SELF_TEST_RULES}\n\nWork out every expected value by "
+            "hand from the task, not from the program, and double-check arithmetic. "
+            f"The tests will be saved as {target} and run with `python -m pytest` from the project root; the program is "
+            f"{', '.join(sorted(programs))}.{retry}")
+
+
+REQUIREMENT_CHECK_SYSTEM = """You review a finished change against the task's numbered requirements.
+For each requirement, trace the code by hand on a small example input and decide whether it is met.
+Reply with one line per requirement, in order:
+N. MET
+N. NOT MET: <a concrete input and what the code does wrong>
+Only write NOT MET when you can name such an input. Requirements about style or wording are MET."""
+
+REQUIREMENTS_MISSED = (
+    "The change passes its checks, but a review against the task found requirements it does not meet:\n"
+    "{missed}\n\nFix the code so every requirement is met. Keep everything that already works."
+)
+
+
+def requirement_check_message(task: str, reqs: list[str], files: dict[str, str]) -> str:
+    numbered = "\n".join(f"{i}. {r}" for i, r in enumerate(reqs, 1))
+    return f"## Task\n{task}\n\n## Requirements\n{numbered}\n\n## Code\n{render_files(files)}"
+
+
+TEST_JUDGE_SYSTEM = """You decide whether a failing unit test is correct for the task it was written for.
+The test was written by another assistant and may itself be wrong: wrong arithmetic, a requirement the task
+never stated, or an expectation that contradicts the task. Work out the correct expected result from the
+task alone, briefly. Then end your reply with exactly one line:
+VERDICT: TEST_WRONG   (the test expects something the task does not require, or expects a wrong value)
+VERDICT: CODE_WRONG   (the test is right and the program breaks the task)"""
+
+
+def test_judge_message(task: str, programs: dict[str, str], test_source: str, failure: str) -> str:
+    return (f"## Task\n{task}\n\n## Program\n{render_files(programs)}\n\n## Failing test\n```python\n"
+            f"{test_source}\n```\n\n## How it failed\n```\n{failure}\n```")
 
 
 def answer_message(question: str, files: dict[str, str]) -> str:

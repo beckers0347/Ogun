@@ -415,6 +415,9 @@ def test_cli_candidates_flag_reaches_the_loop(tmp_path, monkeypatch, capsys, fla
         def __init__(self, cfg=None, profile=None, **k):
             self.profile = profile
 
+        def reasons(self):
+            return False
+
         def fit_context(self):
             return self.profile
 

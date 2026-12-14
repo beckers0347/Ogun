@@ -33,7 +33,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from ogun.core.edits import Patcher, parse_blocks, unified_diff
+from ogun.core.edits import EXAMPLE_PATH, Patcher, parse_blocks, unified_diff
 from ogun.core.llm_client import ChatModel
 from ogun.core.types import CodingOutcome, Message, PatchResult
 from ogun.core.workspace import Workspace
@@ -120,6 +120,7 @@ class LoopConfig:
     critic_with_model: bool = False  # extra model review (advisory warnings only)
     auto_tests: bool = True         # run the test files a reply creates (in a sandbox copy)
     self_test: bool = True          # a new program must ship pytest tests that pass before it is accepted
+    requirement_check: bool = False  # review a passing change against the task's sentences (CLI and app turn it on)
     max_tool_rounds: int = 2
     repo_map_tokens: int = 500
 
@@ -196,6 +197,10 @@ class _Stage:
     initial_failure: str = ""
     label: str = ""
     tests_written: str = ""  # test file Ogun had written for this stage's new program
+    verdicts: dict[str, bool] = field(default_factory=dict)  # Ogun-written test name -> judged correct
+    requirements_checked: bool = False
+    fallback_reason: str = ""
+    fallback: dict[str, str | None] | None = None  # passing version kept while a requirement repair runs
 
 
 # ======================================================================== loop
@@ -360,6 +365,79 @@ class CodingLoop:
             self._emit(Step.PATCH_FAILED, f"test file not usable: {problem}", attempt, False)
         return None
 
+    def _judge_written_tests(self, stage: _Stage, report: VerifyReport, attempt: int,
+                             programs: list[str], tests: list[str]) -> VerifyReport:
+        """A small model writes wrong tests about as often as wrong code. Ask, per failing test Ogun
+        wrote, whether the test or the program breaks the task; remove tests judged wrong and re-run.
+        Each test is judged once per stage, and at most JUDGE_MAX_TESTS per check."""
+        path = stage.tests_written
+        failing = [n for f, n in _FAILED_TEST.findall(report.output) if f.replace("\\", "/") == path]
+        if not failing:
+            return report
+        source = self.ws.read(path)
+        funcs = test_functions(source)
+        code = {p: self.ws.read(p) for p in programs if p.endswith(".py") and not is_test_file(p)
+                and self._safe_exists(p)}
+        wrong: list[str] = []
+        for name in list(dict.fromkeys(failing))[:JUDGE_MAX_TESTS]:
+            if name not in funcs:
+                continue
+            if name not in stage.verdicts:
+                self._check_cancel()
+                failure = _failure_excerpt(report.output, name)
+                messages = [Message("system", prompts.TEST_JUDGE_SYSTEM),
+                            Message("user", prompts.test_judge_message(stage.task, code, funcs[name][2], failure))]
+                verdict = self._ask(messages, 0.0, attempt)
+                stage.verdicts[name] = "TEST_WRONG" not in verdict.rsplit("VERDICT", 1)[-1]
+                self._emit(Step.CRITIQUING, f"judged {name}: {'test is right' if stage.verdicts[name] else 'test is wrong'}",
+                           attempt, None, text=verdict)
+            if not stage.verdicts[name]:
+                wrong.append(name)
+        if not wrong:
+            return report
+        kept = remove_functions(source, [funcs[n][:2] for n in wrong])
+        note = f"removed {len(wrong)} Ogun-written test(s) judged wrong: {', '.join(wrong)}"
+        self.report.notes.append(note)
+        if "def test_" not in kept:
+            self.ws.write(path, kept)
+            self._emit(Step.TEST, note + "; no tests left", attempt, None)
+            self.report.notes.append(f"{', '.join(programs)}: every Ogun-written test was judged wrong, so its "
+                                     "behavior was checked by syntax and lint only")
+            return VerifyReport(True, "all checks passed (static only)", lint_ok=report.lint_ok)
+        self.ws.write(path, kept)
+        self._emit(Step.TEST, note, attempt, None)
+        return self.verify(programs, attempt, list(dict.fromkeys([*tests, path])))
+
+    def _unexample_paths(self, reply: str, stage: _Stage, snapshot: dict[str, str | None]) -> str:
+        """Small models copy 'path/to/file.py' from the instructions in repair turns. When the stage
+        is about exactly one source file, that is the file they mean."""
+        if EXAMPLE_PATH not in reply:
+            return reply
+        focus = {p for p in [*snapshot, *stage.context] if not is_test_file(p) and self._safe_exists(p)}
+        if len(focus) != 1:
+            return reply
+        target = focus.pop()
+        return re.sub(r"(?m)^(\W*)path/to/(?:new_)?file\.py", lambda m: m.group(1) + target, reply)
+
+    def _unmet_requirements(self, stage: _Stage, touched: list[str], attempt: int) -> str:
+        """Small models drop stated rules ("do not modify the input", "ties alphabetically") and
+        their own tests miss the same rules. One review per stage: '' when every requirement is met."""
+        stage.requirements_checked = True
+        reqs = prompts.task_requirements(stage.task)
+        files = {p: self.ws.read(p) for p in touched if self._safe_exists(p) and not is_test_file(p)}
+        if not reqs or not files:
+            return ""
+        self._check_cancel()
+        files = fit_files(files, max(self.budget.chars // 2, 2000))
+        reply = self._ask([Message("system", prompts.REQUIREMENT_CHECK_SYSTEM),
+                           Message("user", prompts.requirement_check_message(stage.task, reqs, files))], 0.0, attempt)
+        unmet = [f"{n}. {reqs[int(n) - 1]}: {why.strip() or 'not met'}"
+                 for n, why in _NOT_MET.findall(reply) if 0 < int(n) <= len(reqs)]
+        msg = (f"requirements not met: {len(unmet)}" if unmet else "every requirement met")
+        self._emit(Step.CRITIQUING, msg, attempt, not unmet, text=reply)
+        stage.fallback_reason = "; ".join(unmet)[:400]
+        return "\n".join(unmet)
+
     def _lint_text(self, path: str, code: str) -> str:
         """Ruff's gate on a test file before it is saved; '' when clean or ruff is missing."""
         if not (self.cfg.use_ruff and shutil.which("ruff")):
@@ -505,6 +583,7 @@ class CodingLoop:
 
     def _trial(self, cid: int, reply: str, stage: _Stage, snapshot: dict[str, str | None], seen: set[str],
                attempt: int, keep: bool, spec: ProjectSpecification | None) -> Trial:
+        reply = self._unexample_paths(reply, stage, snapshot)
         blocks = parse_blocks(reply)
         self._emit(Step.RESPONSE, f"model replied with {len(blocks)} edit block(s)", attempt,
                    text=reply, blocks=len(blocks), candidate=cid)
@@ -572,6 +651,8 @@ class CodingLoop:
                     if note not in self.report.notes:
                         self.report.notes.append(note)
                     report = VerifyReport(True, "all checks passed (static only)", lint_ok=report.lint_ok)
+            if not report.ok and stage.tests_written and self._safe_exists(stage.tests_written):
+                report = self._judge_written_tests(stage, report, attempt, new_programs or patch.files, tests)
             trial.report = report
             if not report.ok:
                 trial.failure = report.output
@@ -639,12 +720,25 @@ class CodingLoop:
                 if best.patch is not None and best.patch.ok:
                     touched.extend(f for f in best.patch.files if f not in touched)
                 if best.ok:
-                    return StageResult(True, attempt, touched, "all checks passed", response)
+                    missed = self._unmet_requirements(stage, touched, attempt) if (
+                        self.cfg.requirement_check and not stage.requirements_checked
+                        and attempt < self.cfg.max_attempts) else ""
+                    if not missed:
+                        return StageResult(True, attempt, touched, "all checks passed", response)
+                    stage.fallback = {p: (self.ws.read(p) if self._safe_exists(p) else None) for p in snapshot}
+                    best.failure, best.duplicate = prompts.REQUIREMENTS_MISSED.format(missed=missed), False
                 failure = best.failure or "verification failed"
                 duplicate = best.duplicate
         except Cancelled:
             self._rollback(snapshot, attempt)
             raise
+        if stage.fallback is not None:  # the requirement repair never passed: keep the version that did
+            self.patcher.restore({p: stage.fallback.get(p, before) for p, before in snapshot.items()})
+            note = "a review found requirements that may not be met, and the fix for them did not pass its checks"
+            self._emit(Step.ROLLBACK, "kept the earlier version that passed every check", attempt, None)
+            self.report.notes.append(f"{note}: {stage.fallback_reason}" if stage.fallback_reason else note)
+            kept = [p for p in touched if self._safe_exists(p)]
+            return StageResult(True, attempt, kept, "all checks passed", response)
         if self.cfg.rollback_on_failure:
             self._rollback(snapshot, attempt)
             touched = []
@@ -931,6 +1025,39 @@ class CodingLoop:
 
 
 # ===================================================================== helpers
+_FAILED_TEST = re.compile(r"^FAILED ([\w./\\-]+\.py)::(\w+)", re.M)
+JUDGE_MAX_TESTS = 4
+_NOT_MET = re.compile(r"^\W*(\d+)\W+NOT MET\b\W*(.*)$", re.M | re.I)
+
+
+def test_functions(source: str) -> dict[str, tuple[int, int, str]]:
+    """Top-level test functions: name -> (first line incl. decorators, last line, source)."""
+    try:
+        tree = ast.parse(source)
+    except SyntaxError:
+        return {}
+    lines = source.splitlines()
+    out = {}
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)) and node.name.startswith("test"):
+            start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+            out[node.name] = (start, node.end_lineno or node.lineno, "\n".join(lines[start - 1:node.end_lineno]))
+    return out
+
+
+def remove_functions(source: str, spans: list[tuple[int, int]]) -> str:
+    drop = {i for a, b in spans for i in range(a, b + 1)}
+    kept = [ln for i, ln in enumerate(source.splitlines(), 1) if i not in drop]
+    return re.sub(r"\n{4,}", "\n\n\n", "\n".join(kept)).rstrip() + "\n"
+
+
+def _failure_excerpt(output: str, name: str, limit: int = 1500) -> str:
+    """The pytest failure section for one test, or the summary line."""
+    m = re.search(rf"_{{3,}} {re.escape(name)} _{{3,}}\n(.*?)(?=\n_{{3,}} |\n={{3,}} )", output, re.S)
+    text = m.group(1) if m else "\n".join(ln for ln in output.splitlines() if name in ln)
+    return text[-limit:]
+
+
 _FENCED = re.compile(r"```[ \t]*(?:python|py)?[ \t]*\n(.*?)```", re.S | re.I)
 
 
@@ -943,17 +1070,77 @@ def extract_tests(reply: str, default_path: str) -> tuple[str, str, str]:
             path = b.path.replace("\\", "/")
             candidates.append(b.replace)
     candidates += _FENCED.findall(reply)
+    candidates += _salvage_truncated(reply)
     candidates.append(reply)
-    for code in candidates:
+    first_error = ""
+    for code in candidates:  # the first block that parses wins; a broken one does not end the search
         code = code.strip("\n") + "\n"
         if "def test_" not in code:
             continue
         try:
             ast.parse(code)
         except SyntaxError as exc:
-            return path, "", f"the test code has a syntax error on line {exc.lineno}: {exc.msg}"
-        return path, code, ""
-    return path, "", "no pytest test functions (def test_...) were found"
+            first_error = first_error or f"the test code has a syntax error on line {exc.lineno}: {exc.msg}"
+            continue
+        return path, _add_missing_imports(_dedupe_tests(code)), ""
+    return path, "", first_error or "no pytest test functions (def test_...) were found"
+
+
+_OPEN_FENCE = re.compile(r"```[ \t]*(?:python|py)?[ \t]*\n", re.I)
+_TOP_LEVEL = re.compile(r"^(?:@|def |async def |class )", re.M)
+
+
+_STD_IMPORTS = {"sys": "import sys", "os": "import os", "subprocess": "import subprocess", "json": "import json",
+                "re": "import re", "shutil": "import shutil", "tempfile": "import tempfile", "pytest": "import pytest",
+                "string": "import string", "math": "import math", "csv": "import csv",
+                "Path": "from pathlib import Path"}
+
+
+def _dedupe_tests(code: str) -> str:
+    """Small models can loop, writing the same test again and again: keep each name's first copy."""
+    tree = ast.parse(code)
+    seen: set[str] = set()
+    spans = []
+    for node in tree.body:
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            if node.name in seen:
+                start = min([node.lineno, *(d.lineno for d in node.decorator_list)])
+                spans.append((start, node.end_lineno or node.lineno))
+            seen.add(node.name)
+    return remove_functions(code, spans) if spans else code
+
+
+def _add_missing_imports(code: str) -> str:
+    """'sys' used but never imported is the most common writer slip; add plain standard imports."""
+    tree = ast.parse(code)
+    bound = {a.asname or a.name.split(".")[0] for n in ast.walk(tree) if isinstance(n, (ast.Import, ast.ImportFrom))
+             for a in n.names}
+    bound |= {n.name for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.ClassDef, ast.AsyncFunctionDef))}
+    bound |= {t.id for n in ast.walk(tree) if isinstance(n, ast.Assign) for t in n.targets if isinstance(t, ast.Name)}
+    bound |= {a.arg for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef))
+              for a in n.args.args}
+    used = {n.id for n in ast.walk(tree) if isinstance(n, ast.Name) and isinstance(n.ctx, ast.Load)}
+    missing = [_STD_IMPORTS[name] for name in sorted(used - bound) if name in _STD_IMPORTS]
+    return "\n".join(missing) + "\n" + code if missing else code
+
+
+def _salvage_truncated(reply: str) -> list[str]:
+    """A test file cut off mid-function (the reply ran into the context limit, unclosed fence):
+    keep every complete top-level definition before the cut."""
+    opens = list(_OPEN_FENCE.finditer(reply))
+    if not opens or reply.count("```") % 2 == 0:
+        return []
+    body = reply[opens[-1].end():]
+    cuts = [m.start() for m in _TOP_LEVEL.finditer(body)]
+    for cut in reversed(cuts):
+        head = body[:cut].rstrip() + "\n"
+        try:
+            ast.parse(head)
+        except SyntaxError:
+            continue
+        if "def test_" in head:
+            return [head]
+    return []
 
 
 def _sampling(fn: Callable, temperature: float, seed: int | None) -> dict:

@@ -85,6 +85,7 @@ def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], can
     ws = Workspace(req.repo)
     return CodingLoop(client, ws,
                       LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None,
+                                 requirement_check=client.reasons(),
                                  num_ctx=profile.num_ctx, candidates=req.candidates or default_n(profile),
                                  mode=req.scope),
                       on_event=sink, cancel=cancel, extensions=ExtensionBridge.from_root(OGUN_ROOT, ws))
