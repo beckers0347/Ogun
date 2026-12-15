@@ -12,11 +12,13 @@ from .types import HardwareProfile
 
 # Candidates are tried in order; the LLM client picks the first one installed.
 TIER_MODELS: dict[int, tuple[str, ...]] = {
-    1: ("qwen3-coder:3b", "qwen2.5-coder:3b"),
-    2: ("qwen3-coder:7b", "qwen2.5-coder:7b"),
-    # qwen3.5:9b reasons before answering: on a 27-task benchmark it solved 21-23 tasks against
-    # 18-20 for qwen2.5-coder:14b on the same 12 GB card, at about 5x the time per task.
-    3: ("qwen3-coder:30b-a3b", "qwen3-coder:14b", "qwen3-coder:30b", "qwen3.5:9b", "qwen2.5-coder:14b"),
+    # Every tag here must exist on the Ollama registry: a missing one is skipped without a warning.
+    1: ("qwen2.5-coder:3b",),
+    2: ("qwen2.5-coder:7b",),
+    # 27-task benchmark on a 12 GB card: qwen3-coder:30b (mixture of experts, ~3B active, split
+    # between GPU and CPU) solved 24 at about a minute per task; qwen3.5:9b solved 21-23 at about
+    # 1.5 minutes; qwen2.5-coder:14b solved 18-20.
+    3: ("qwen3-coder:30b", "qwen3.5:9b", "qwen2.5-coder:14b"),
 }
 TIER_CTX: dict[int, int] = {1: 4096, 2: 8192, 3: 16384}
 
@@ -144,7 +146,13 @@ def fit_num_ctx(max_ctx: int, weights_gb: float, kv_per_token: float, available_
     """Largest context window whose weights + KV cache + overhead stay inside free VRAM.
 
     Over-committing does not fail on Windows: the driver pages VRAM to system RAM and the
-    model slows down ~25x, so this stays inside the measured free memory instead."""
+    model slows down ~25x, so this stays inside the measured free memory instead.
+
+    A model whose weights alone do not fit is split between GPU and CPU by Ollama, whose own
+    placement budgets the cache, so shrinking the window there only costs quality: qwen3-coder:30b
+    (19 GB) on the 12 GB card ran at 36.8 tokens/s at 16k, and Ogun had cut it to 4k."""
+    if weights_gb + COMPUTE_OVERHEAD_GB + HEADROOM_GB > available_gb:
+        return max_ctx
     for ctx in CTX_STEPS:
         if ctx > max_ctx:
             continue

@@ -128,7 +128,7 @@ def test_load_models_offline_reports_error():
         time.sleep(0.02)
     info = msgs[0].payload
     assert msgs[0].kind == "models" and info["installed"] == [] and info["error"]
-    assert info["preferred"] == "qwen3-coder:30b-a3b"
+    assert info["preferred"] == "qwen3-coder:30b"
 
 
 def test_tier_badge_and_event_formatting():

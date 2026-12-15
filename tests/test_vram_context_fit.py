@@ -25,11 +25,18 @@ def test_kv_bytes_per_token_for_qwen14b():
 @pytest.mark.parametrize("available, expected", [
     (10.2, 8192),    # the measured machine: 12.2 GB card, ~2 GB held by other apps
     (11.5, 16384),   # those apps closed: the tier default fits again
-    (5.0, 4096),     # nothing fits: smallest useful window, never 0
+    (9.6, 4096),     # the weights just fit: smallest useful window, never 0
 ])
 def test_fit_num_ctx_matches_the_measured_machine(available, expected):
     per_token = hardware.kv_bytes_per_token(QWEN14_INFO, "q8_0")
     assert hardware.fit_num_ctx(16384, WEIGHTS_GB, per_token, available) == expected
+
+
+def test_a_model_larger_than_free_vram_keeps_the_full_window():
+    # Ollama splits such a model between GPU and CPU itself; Ogun had cut qwen3-coder:30b to 4k.
+    per_token = hardware.kv_bytes_per_token(QWEN14_INFO, "q8_0")
+    assert hardware.fit_num_ctx(16384, 18.6e9 / 1024**3, per_token, 10.8) == 16384
+    assert hardware.fit_num_ctx(16384, WEIGHTS_GB, per_token, 5.0) == 16384
 
 
 def test_fit_never_exceeds_the_tier_default():

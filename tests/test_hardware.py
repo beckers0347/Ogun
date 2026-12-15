@@ -15,9 +15,9 @@ def test_tiers(ram, vram, tier):
 
 def test_profile_models_and_ctx():
     t1 = hardware.build_profile(4, 8, 0)
-    assert t1.model_candidates == ("qwen3-coder:3b", "qwen2.5-coder:3b") and t1.num_ctx == 4096
+    assert t1.model_candidates == ("qwen2.5-coder:3b",) and t1.num_ctx == 4096
     t2 = hardware.build_profile(8, 16, 0)
-    assert t2.preferred_model == "qwen3-coder:7b" and t2.num_ctx == 8192
+    assert t2.preferred_model == "qwen2.5-coder:7b" and t2.num_ctx == 8192
     t3 = hardware.build_profile(16, 64, 24)
     assert "qwen2.5-coder:14b" in t3.model_candidates and t3.num_ctx == 16384
 
