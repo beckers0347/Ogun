@@ -107,6 +107,7 @@ class LoopConfig:
     max_attempts: int = 3
     test_command: str | None = None
     test_timeout: float = 300.0
+    written_test_timeout: float = 90.0  # Ogun-written tests: a hang there is a bad test, not a slow suite
     use_ruff: bool = True
     rollback_on_failure: bool = True
     max_context_files: int = 6
@@ -121,6 +122,8 @@ class LoopConfig:
     auto_tests: bool = True         # run the test files a reply creates (in a sandbox copy)
     self_test: bool = True          # a new program must ship pytest tests that pass before it is accepted
     requirement_check: bool = False  # review a passing change against the task's sentences (CLI and app turn it on)
+    keep_best_new_program: bool = True  # a new program that never fully passed: keep its best attempt, marked unverified
+    keep_best_min_pass: float = 0.5     # ...but only if it passed at least this share of Ogun's tests
     max_tool_rounds: int = 2
     repo_map_tokens: int = 500
 
@@ -200,6 +203,7 @@ class _Stage:
     verdicts: dict[str, bool] = field(default_factory=dict)  # Ogun-written test name -> judged correct
     requirements_checked: bool = False
     fallback_reason: str = ""
+    best_kept: tuple[float, int, int, dict[str, str | None]] | None = None  # (score, passed, total, files)
     fallback: dict[str, str | None] | None = None  # passing version kept while a requirement repair runs
 
 
@@ -419,6 +423,21 @@ class CodingLoop:
         target = focus.pop()
         return re.sub(r"(?m)^(\W*)path/to/(?:new_)?file\.py", lambda m: m.group(1) + target, reply)
 
+    def _remember_best(self, stage: _Stage, best: Trial, snapshot: dict[str, str | None]) -> None:
+        """Track the attempt that passed the most Ogun-written tests, for a brand-new program only.
+        An edit to existing code that never passed is always rolled back."""
+        r = best.report
+        if not (self.cfg.keep_best_new_program and r is not None and r.tests_total and r.tests_passed):
+            return  # tests never ran (syntax or lint failed) or none passed
+        if any(before is not None for p, before in snapshot.items() if not is_test_file(p)):
+            return
+        score = r.tests_passed / r.tests_total
+        if score < self.cfg.keep_best_min_pass:
+            return  # mostly broken: nothing is better than a program that fails most of its own tests
+        if stage.best_kept is None or score > stage.best_kept[0]:
+            files = {p: (self.ws.read(p) if self._safe_exists(p) else None) for p in snapshot}
+            stage.best_kept = (score, r.tests_passed, r.tests_total, files)
+
     def _unmet_requirements(self, stage: _Stage, touched: list[str], attempt: int) -> str:
         """Small models drop stated rules ("do not modify the input", "ties alphabetically") and
         their own tests miss the same rules. One review per stage: '' when every requirement is met."""
@@ -461,7 +480,8 @@ class CodingLoop:
         with tempfile.TemporaryDirectory(prefix="ogun-tests-") as tmp:
             root = Path(tmp) / self.ws.root.name
             self._copy_to_sandbox(root)
-            return Workspace(root, self.ws.excludes).run(args, timeout=self.cfg.test_timeout)
+            return Workspace(root, self.ws.excludes).run(args, timeout=min(self.cfg.test_timeout,
+                                                                           self.cfg.written_test_timeout))
 
     def _copy_to_sandbox(self, dest: Path) -> None:
         files, total = [], 0
@@ -719,6 +739,7 @@ class CodingLoop:
                     self.patcher.apply_text(best.response, {p for p, t in snapshot.items() if t is None})
                 if best.patch is not None and best.patch.ok:
                     touched.extend(f for f in best.patch.files if f not in touched)
+                    self._remember_best(stage, best, snapshot)
                 if best.ok:
                     missed = self._unmet_requirements(stage, touched, attempt) if (
                         self.cfg.requirement_check and not stage.requirements_checked
@@ -739,6 +760,15 @@ class CodingLoop:
             self.report.notes.append(f"{note}: {stage.fallback_reason}" if stage.fallback_reason else note)
             kept = [p for p in touched if self._safe_exists(p)]
             return StageResult(True, attempt, kept, "all checks passed", response)
+        if stage.best_kept is not None and self.cfg.rollback_on_failure:
+            _, passed, total, files = stage.best_kept
+            self.patcher.restore({p: files.get(p, before) for p, before in snapshot.items()})
+            note = (f"NOT verified: kept the best attempt ({passed} of {total} Ogun-written tests passed); "
+                    "review it before use")
+            self._emit(Step.ROLLBACK, note, attempt, None)
+            self.report.notes.append(note)
+            kept = [p for p in snapshot if self._safe_exists(p)]
+            return StageResult(False, self.cfg.max_attempts, kept, failure, response)
         if self.cfg.rollback_on_failure:
             self._rollback(snapshot, attempt)
             touched = []

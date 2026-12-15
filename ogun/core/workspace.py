@@ -79,7 +79,8 @@ class Workspace:
         start = time.perf_counter()
         workdir = self.resolve(cwd) if cwd else self.root
         try:
-            proc = subprocess.run(list(args), cwd=workdir, capture_output=True, text=True,
+            # stdin is closed: a program that calls input() fails at once instead of hanging until the timeout
+            proc = subprocess.run(list(args), cwd=workdir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
                                   timeout=timeout, encoding="utf-8", errors="replace")
             return CommandResult(tuple(args), proc.returncode, proc.stdout[-max_output:],
                                  proc.stderr[-max_output:], time.perf_counter() - start)

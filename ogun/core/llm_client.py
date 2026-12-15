@@ -5,6 +5,7 @@ from __future__ import annotations
 import dataclasses
 import json
 import os
+import time
 import urllib.error
 import urllib.request
 from collections.abc import Iterator, Sequence
@@ -17,6 +18,28 @@ from .types import HardwareProfile, Message
 
 class LLMError(RuntimeError):
     pass
+
+
+def start_hint(exc: BaseException) -> str:
+    """'Start Ollama' only helps when the server could not be reached at all."""
+    return "\nStart Ollama with:  ollama serve" if "Cannot reach" in str(exc) else ""
+
+
+SERVER_ERROR_RETRIES = 1    # an HTTP 5xx is retried this many times
+SERVER_ERROR_WAIT_S = 3.0
+
+
+def _error_detail(exc: urllib.error.HTTPError) -> str:
+    """The server's own reason (Ollama sends {"error": "..."}), else the HTTP reason phrase."""
+    try:
+        body = exc.read().decode("utf-8", "replace").strip()
+    except OSError:
+        body = ""
+    try:
+        body = str(json.loads(body).get("error") or body)
+    except (ValueError, AttributeError):
+        pass
+    return (body or str(exc.reason))[:300]
 
 
 class ChatModel(Protocol):
@@ -39,12 +62,23 @@ class LLMClient:
         if self.config.backend == "openai":
             headers["Authorization"] = f"Bearer {self.config.openai_api_key}"
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
-        try:
-            resp = urllib.request.urlopen(req, timeout=self.config.request_timeout_s)
-        except urllib.error.URLError as exc:
-            raise LLMError(f"Cannot reach local model server at {url}: {exc}") from exc
-        except (TimeoutError, OSError) as exc:  # a read timeout is not a URLError
-            raise LLMError(self._timeout_message(url, exc)) from exc
+        for retry in range(SERVER_ERROR_RETRIES + 1):
+            try:
+                resp = urllib.request.urlopen(req, timeout=self.config.request_timeout_s)
+                break
+            except urllib.error.HTTPError as exc:
+                # The server is running but failed this request; for Ollama that is usually a model that
+                # could not load (GPU memory taken by other programs). Often transient, so retry once.
+                detail = _error_detail(exc)
+                if exc.code < 500 or retry == SERVER_ERROR_RETRIES:
+                    raise LLMError(f"The model server at {url} returned HTTP {exc.code}: {detail}. "
+                                   + ("If this mentions memory, close GPU-heavy programs or set OGUN_NUM_CTX "
+                                      "lower." if exc.code >= 500 else "")) from exc
+                time.sleep(SERVER_ERROR_WAIT_S)
+            except urllib.error.URLError as exc:
+                raise LLMError(f"Cannot reach local model server at {url}: {exc}") from exc
+            except (TimeoutError, OSError) as exc:  # a read timeout is not a URLError
+                raise LLMError(self._timeout_message(url, exc)) from exc
         if stream:
             return resp
         try:

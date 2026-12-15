@@ -365,3 +365,75 @@ def test_truncated_looping_reply_keeps_one_copy_of_each_complete_test():
 def test_missing_imports_are_not_added_when_the_name_is_bound():
     code = "import sys as s\nPath = 1\n\n\ndef test_x(tmp_path):\n    assert Path and s and tmp_path\n"
     assert extract_tests("```python\n" + code + "```", "t.py")[1] == code
+
+
+# ------------------------------------------- keep the best attempt of a new program
+TWO_TESTS = TEST + "\n\ndef test_type():\n    assert isinstance(make(4), str)\n"
+
+
+def test_new_program_that_never_fully_passes_keeps_its_best_attempt(tmp_path):
+    # Final benchmark run: a temperature converter was rolled back entirely, so the user got nothing.
+    llm = RoutingLLM([new("pw.py", BUGGY), "no blocks", "still no blocks"], [fenced(TWO_TESTS)])
+    out = loop(Workspace(tmp_path), llm, max_attempts=3).run(TASK)
+    assert not out.success and (tmp_path / "pw.py").read_text() == BUGGY
+    assert "pw.py" in out.files_changed and any("NOT verified" in n and "1 of 2" in n for n in out.notes)
+
+
+def test_a_failing_edit_to_existing_code_is_still_rolled_back(tmp_path):
+    (tmp_path / "pw.py").write_text(GOOD, encoding="utf-8")
+    (tmp_path / "tests").mkdir()
+    (tmp_path / "tests" / "test_pw.py").write_text(TWO_TESTS, encoding="utf-8")
+    bad = "pw.py\n<<<<<<< SEARCH\n" + GOOD + "=======\n" + BUGGY + ">>>>>>> REPLACE\n"
+    llm = RoutingLLM([bad, "no blocks", "no blocks"])
+    out = loop(Workspace(tmp_path), llm, max_attempts=3,
+               test_command=f'"{sys.executable}" -m pytest -q -p no:cacheprovider tests').run("change pw.py")
+    assert not out.success and (tmp_path / "pw.py").read_text() == GOOD and not out.notes
+
+
+def test_commands_get_no_keyboard_so_input_fails_fast(tmp_path):
+    # Final benchmark run: a written test ran a program that called input() and hung for 300 s.
+    res = Workspace(tmp_path).run([sys.executable, "-c", "input()"], timeout=30)
+    assert not res.ok and not res.timed_out and res.duration_s < 20
+
+
+def test_new_program_checklist_asks_for_strict_input_and_clean_cli_errors():
+    note = prompts.TESTABILITY_NOTE
+    assert "WHOLE input" in note and "stderr and exit with status 1" in note and "not input()" in note
+
+
+def test_judge_sees_the_task_and_test_but_not_the_program():
+    # A benchmark run: shown the program, the judge removed a correct test of the task's own example '1h30m'.
+    msg = prompts.test_judge_message("parse '1h30m' to 5400", {"duration.py": "SECRET_PROGRAM_BODY"},
+                                     "def test_a():\n    assert parse('1h30m') == 5400\n", "ValueError")
+    assert "SECRET_PROGRAM_BODY" not in msg and "1h30m" in msg and "ValueError" in msg
+    assert "never wrong" in prompts.TEST_JUDGE_SYSTEM and "Strict is not narrow" in prompts.TESTABILITY_NOTE
+
+
+def test_keep_best_needs_at_least_half_of_the_tests(tmp_path):
+    # A benchmark run kept a parser that passed 14 of 111 of its own tests.
+    three = TWO_TESTS + "\n\ndef test_len():\n    assert len(make(4)) == 4\n"
+    llm = RoutingLLM([new("pw.py", BUGGY), "no blocks", "still no blocks"], [fenced(three)])
+    out = loop(Workspace(tmp_path), llm, max_attempts=3).run(TASK)
+    assert not out.success and not (tmp_path / "pw.py").exists() and not out.notes
+
+
+def test_server_error_is_retried_then_reported_with_its_reason(monkeypatch):
+    import io
+    import urllib.error
+
+    from ogun.core import llm_client
+    calls = []
+
+    def boom(req, timeout=None):
+        calls.append(1)
+        raise urllib.error.HTTPError("http://x", 500, "Internal Server Error", {},
+                                     io.BytesIO(b'{"error":"model requires more system memory"}'))
+    monkeypatch.setattr(llm_client.urllib.request, "urlopen", boom)
+    monkeypatch.setattr(llm_client, "SERVER_ERROR_WAIT_S", 0)
+    client = llm_client.LLMClient.__new__(llm_client.LLMClient)
+    client.config = type("C", (), {"backend": "ollama", "request_timeout_s": 5})()
+    with pytest.raises(llm_client.LLMError) as err:
+        client._post("http://x", {}, stream=False)
+    assert len(calls) == 2 and "more system memory" in str(err.value)
+    assert llm_client.start_hint(err.value) == ""
+    assert "ollama serve" in llm_client.start_hint(llm_client.LLMError("Cannot reach local model server"))

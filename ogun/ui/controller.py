@@ -27,7 +27,7 @@ from ogun.coding.extensions_bridge import OGUN_ROOT, ExtensionBridge, ExtensionR
 from ogun.coding.loop import CodingLoop, LoopConfig
 from ogun.core import hardware
 from ogun.core.config import OgunConfig
-from ogun.core.llm_client import LLMClient, LLMError
+from ogun.core.llm_client import LLMClient, LLMError, start_hint
 from ogun.core.types import CodingOutcome, HardwareProfile
 from ogun.core.workspace import Workspace
 from ogun.reasoning.evaluator import default_n
@@ -427,7 +427,7 @@ class Controller:
             self.shutdown_extensions(loop)
             self.queue.put(UiMessage("done", outcome))
         except LLMError as exc:
-            self.queue.put(UiMessage("error", f"{exc}\nIs Ollama running? Start it with:  ollama serve"))
+            self.queue.put(UiMessage("error", f"{exc}{start_hint(exc)}"))
         except Exception as exc:  # noqa: BLE001 - report anything to the UI instead of dying silently
             self.queue.put(UiMessage("error", f"{type(exc).__name__}: {exc}"))
         finally:

@@ -21,7 +21,7 @@ from dataclasses import asdict
 
 from ogun.core import hardware
 from ogun.core.config import OLLAMA_SERVER_ENV, OgunConfig
-from ogun.core.llm_client import LLMClient, LLMError
+from ogun.core.llm_client import LLMClient, LLMError, start_hint
 from ogun.core.workspace import Workspace
 
 # Domain registry. A future ``ogun.chat`` package registers itself here as "chat"
@@ -245,7 +245,7 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         try:
             out = loop.run(task, args.files)
         except LLMError as exc:
-            print(f"[ogun] {exc}\nStart Ollama with:  ollama serve", file=sys.stderr)
+            print(f"[ogun] {exc}{start_hint(exc)}", file=sys.stderr)
             return 2
         if out.attempts == 0 and not out.cancelled and out.final_response:  # answered without a coding run
             if not out.streamed:  # streamed answers were already printed token by token

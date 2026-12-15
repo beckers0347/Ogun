@@ -60,9 +60,19 @@ TASK_INSTRUCTIONS = (
     "Callers listed in the context must keep working."
 )
 
-TESTABILITY_NOTE = """## Testability
-Ogun writes and runs tests for a new program after you write it. Put the logic in functions that take
-arguments and return results; keep input(), sys.argv handling and printing under `if __name__ == "__main__":`."""
+TESTABILITY_NOTE = """## New program checklist
+Ogun writes and runs tests for a new program after you write it.
+- Put the logic in functions that take arguments and return results; keep sys.argv handling and printing
+  under `if __name__ == "__main__":`. Read input from the command line, not input().
+- Be strict about input: accept exactly what the task describes and raise ValueError for anything else.
+  For text formats, check the WHOLE input against the format (every character accounted for), not just
+  whether parts of it look right. Think of at least three malformed inputs and make sure each is rejected.
+- Strict is not narrow: every valid form the task describes must still work, including each example it
+  gives and the edges of any stated range (for example the largest allowed value).
+- Command line: for wrong arguments, a missing file or folder, or invalid input, print a one-line message to
+  stderr and exit with status 1. No tracebacks. Exit 0 only on success.
+- Before you reply, run each of the task's own examples through your code in your head and check the exact
+  result."""
 
 TEST_WRITER_SYSTEM = """You write pytest tests for a program that was just written for a user.
 Reply with exactly one ```python code block containing the complete test file, and nothing else."""
@@ -188,14 +198,18 @@ def requirement_check_message(task: str, reqs: list[str], files: dict[str, str])
 TEST_JUDGE_SYSTEM = """You decide whether a failing unit test is correct for the task it was written for.
 The test was written by another assistant and may itself be wrong: wrong arithmetic, a requirement the task
 never stated, or an expectation that contradicts the task. Work out the correct expected result from the
-task alone, briefly. Then end your reply with exactly one line:
+task alone, briefly; you are not shown the program, so do not guess what it does. Every example the task
+gives is valid input with the result the task states: a test that such an example works is never wrong.
+Then end your reply with exactly one line:
 VERDICT: TEST_WRONG   (the test expects something the task does not require, or expects a wrong value)
 VERDICT: CODE_WRONG   (the test is right and the program breaks the task)"""
 
 
 def test_judge_message(task: str, programs: dict[str, str], test_source: str, failure: str) -> str:
-    return (f"## Task\n{task}\n\n## Program\n{render_files(programs)}\n\n## Failing test\n```python\n"
-            f"{test_source}\n```\n\n## How it failed\n```\n{failure}\n```")
+    # The program is deliberately left out: shown it, a small model sides with the program it can read.
+    del programs
+    return (f"## Task\n{task}\n\n## Failing test\n```python\n{test_source}\n```\n\n"
+            f"## How it failed\n```\n{failure}\n```")
 
 
 def answer_message(question: str, files: dict[str, str]) -> str:
