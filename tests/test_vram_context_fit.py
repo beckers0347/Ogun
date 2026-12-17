@@ -113,5 +113,41 @@ def test_reasons_reads_the_thinking_capability(monkeypatch):
     client = LLMClient(OgunConfig(), build_profile(12, 32, 12, "RTX"), model="m")
     monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion", "thinking"]})
     assert client.reasons()
+    client._reasons = None  # the answer is cached per client: a model's capabilities do not change
     monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion", "insert"]})
     assert not client.reasons()
+
+
+def test_reasoning_model_gets_its_sampling_and_a_larger_window(monkeypatch):
+    from ogun.core.config import OgunConfig
+    from ogun.core.hardware import build_profile
+    from ogun.core.llm_client import REASONING_MIN_CTX, LLMClient
+    client = LLMClient(OgunConfig(), build_profile(12, 64, 12, "RTX"), model="m")
+    monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion", "thinking"]})
+    monkeypatch.setattr(client, "_get", lambda *a, **k: {"models": []})
+    client.fit_context()
+    assert client.profile.num_ctx >= REASONING_MIN_CTX and "reasoning" in client.ctx_note
+    opts = client._payload([], 0.2, stream=False)[1]["options"]
+    assert opts["temperature"] == 0.6 and opts["top_k"] == 20 and opts["top_p"] == 0.95
+    assert client._payload([], 0.9, stream=False)[1]["options"]["temperature"] == 0.9
+
+
+def test_non_reasoning_model_keeps_ogun_sampling(monkeypatch):
+    from ogun.core.config import OgunConfig
+    from ogun.core.hardware import build_profile
+    from ogun.core.llm_client import LLMClient
+    client = LLMClient(OgunConfig(), build_profile(12, 64, 12, "RTX"), model="m")
+    monkeypatch.setattr(client, "_post", lambda *a, **k: {"capabilities": ["completion"]})
+    assert not client.reasons()
+    opts = client._payload([], 0.2, stream=False)[1]["options"]
+    assert opts["temperature"] == 0.2 and "top_k" not in opts
+
+
+def test_reasoning_model_waits_longer_for_a_reply(monkeypatch):
+    from ogun.core.config import OgunConfig
+    from ogun.core.hardware import build_profile
+    from ogun.core.llm_client import REASONING_TIMEOUT_S, LLMClient
+    client = LLMClient(OgunConfig(), build_profile(12, 64, 12, "RTX"), model="m")
+    assert client.timeout_s == OgunConfig().request_timeout_s
+    client._reasons = True
+    assert client.timeout_s == REASONING_TIMEOUT_S

@@ -15,10 +15,11 @@ TIER_MODELS: dict[int, tuple[str, ...]] = {
     # Every tag here must exist on the Ollama registry: a missing one is skipped without a warning.
     1: ("qwen2.5-coder:3b",),
     2: ("qwen2.5-coder:7b",),
-    # 27-task benchmark on a 12 GB card: qwen3-coder:30b (mixture of experts, ~3B active, split
-    # between GPU and CPU) solved 24 at about a minute per task; qwen3.5:9b solved 21-23 at about
-    # 1.5 minutes; qwen2.5-coder:14b solved 18-20.
-    3: ("qwen3-coder:30b", "qwen3.5:9b", "qwen2.5-coder:14b"),
+    # Benchmarks on a 12 GB card (27 everyday tasks / 10 harder ones; Opus 5.5: 27 / 10):
+    #   qwen3.6:35b-a3b-coding  27 / 9   reasoning MoE, ~3B active, ~3.4 min per everyday task
+    #   qwen3-coder:30b         24 / 5-6 no reasoning, ~40 s per task (use --model for speed)
+    #   qwen3.5:9b              21-23    qwen2.5-coder:14b 18-20
+    3: ("qwen3.6:35b-a3b-coding", "qwen3-coder:30b", "qwen3.5:9b", "qwen2.5-coder:14b"),
 }
 TIER_CTX: dict[int, int] = {1: 4096, 2: 8192, 3: 16384}
 

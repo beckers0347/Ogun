@@ -20,6 +20,15 @@ class LLMError(RuntimeError):
     pass
 
 
+# A reasoning model thinks before it answers: on the hard benchmark qwen3.6:35b-a3b-coding averaged
+# 18,500 tokens per reply, more than Ogun's 16k default window. Qwen's model cards also warn that low
+# temperature in thinking mode causes endless repetition, and recommend these settings for coding.
+REASONING_MIN_CTX = 32768
+# A hard task kept qwen3.6 thinking for more than the 600 s default; the reply was thrown away.
+REASONING_TIMEOUT_S = 3600.0
+REASONING_SAMPLING = {"temperature": 0.6, "top_p": 0.95, "top_k": 20, "min_p": 0.0, "repeat_penalty": 1.0}
+
+
 def start_hint(exc: BaseException) -> str:
     """'Start Ollama' only helps when the server could not be reached at all."""
     return "\nStart Ollama with:  ollama serve" if "Cannot reach" in str(exc) else ""
@@ -54,6 +63,7 @@ class LLMClient:
         self.profile = profile
         self._model = model or config.model_override
         self.ctx_note = ""  # why num_ctx is what it is, after fit_context()
+        self._reasons: bool | None = None
 
     # ---------------------------------------------------------------- transport
     def _post(self, url: str, payload: dict[str, Any], stream: bool) -> Any:
@@ -64,7 +74,7 @@ class LLMClient:
         req = urllib.request.Request(url, data=data, headers=headers, method="POST")
         for retry in range(SERVER_ERROR_RETRIES + 1):
             try:
-                resp = urllib.request.urlopen(req, timeout=self.config.request_timeout_s)
+                resp = urllib.request.urlopen(req, timeout=self.timeout_s)
                 break
             except urllib.error.HTTPError as exc:
                 # The server is running but failed this request; for Ollama that is usually a model that
@@ -89,7 +99,7 @@ class LLMClient:
 
     def _timeout_message(self, url: str, exc: BaseException) -> str:
         return (f"The model server at {url} stopped answering ({type(exc).__name__}: {exc}) after up to "
-                f"{self.config.request_timeout_s:.0f}s. If generation is very slow, other programs may be "
+                f"{self.timeout_s:.0f}s. If generation is very slow, other programs may be "
                 "using the GPU's memory; close them or set OGUN_NUM_CTX lower.")
 
     def _get(self, url: str) -> Any:
@@ -131,17 +141,26 @@ class LLMClient:
         self._model = chosen or self.profile.preferred_model
         return self._model
 
+    @property
+    def timeout_s(self) -> float:
+        """How long to wait for one reply. A reasoning model can think for many minutes on a hard task."""
+        base = self.config.request_timeout_s
+        return max(base, REASONING_TIMEOUT_S) if getattr(self, "_reasons", None) else base
+
     def reasons(self) -> bool:
         """True when the model thinks before it answers (Ollama capability 'thinking').
         Reviews by a model that does not reason were wrong often enough to break correct
         code in benchmark runs, so those reviews are only turned on for reasoning models."""
+        if self._reasons is not None:
+            return self._reasons
         if self.config.backend != "ollama":
             return False
         try:
             show = self._post(self.config.ollama_url.rstrip("/") + "/api/show", {"model": self.model}, stream=False)
         except (LLMError, ValueError, OSError):
             return False
-        return "thinking" in (show.get("capabilities") or [])
+        self._reasons = "thinking" in (show.get("capabilities") or [])
+        return self._reasons
 
     # ---------------------------------------------------------------- context
     def fit_context(self) -> HardwareProfile:
@@ -153,6 +172,9 @@ class LLMClient:
         that cannot be measured keeps the tier default."""
         if self.config.backend != "ollama" or self.config.num_ctx_override or not self.profile.vram_gb:
             return self.profile
+        if self.reasons() and self.profile.num_ctx < REASONING_MIN_CTX:
+            self.profile = dataclasses.replace(self.profile, num_ctx=REASONING_MIN_CTX)
+            self.ctx_note = f"context {REASONING_MIN_CTX} (reasoning model: its thinking needs a larger window)"
         base = self.config.ollama_url.rstrip("/")
         try:
             model = self.model
@@ -190,6 +212,8 @@ class LLMClient:
                          "seed": self.config.seed if seed is None else seed, "stream": stream}
         url = self.config.ollama_url.rstrip("/") + "/api/chat"
         opts = self.config.ollama_options(self.profile.num_ctx, self.profile.num_thread, temperature, seed)
+        if self._reasons:  # only once reasons() has confirmed it; never an extra request per call
+            opts.update(REASONING_SAMPLING, temperature=max(temperature, REASONING_SAMPLING["temperature"]))
         return url, {"model": self.model, "messages": msgs, "options": opts, "stream": stream,
                      "keep_alive": self.config.keep_alive}
 
