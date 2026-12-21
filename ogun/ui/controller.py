@@ -28,6 +28,7 @@ from ogun.coding.loop import CodingLoop, LoopConfig
 from ogun.core import hardware
 from ogun.core.config import OgunConfig
 from ogun.core.llm_client import LLMClient, LLMError, start_hint
+from ogun.core.model_router import select_model_for_task
 from ogun.core.types import CodingOutcome, HardwareProfile
 from ogun.core.workspace import Workspace
 from ogun.reasoning.evaluator import default_n
@@ -66,7 +67,7 @@ class RunRequest:
     model: str | None = None
     test_command: str | None = None
     files: list[str] = field(default_factory=list)
-    max_attempts: int = 3
+    max_attempts: int = 5
     scope: str = "auto"  # "auto" | "single" | "milestones"
     candidates: int | None = None
 
@@ -76,9 +77,61 @@ EngineFactory = Callable[[str | None], SelfEvolutionEngine]
 ToolSmithFactory = Callable[[str | None], ToolSmith]
 
 
+def _auto_select_model(
+    task: str,
+    cfg: OgunConfig,
+    prof: HardwareProfile,
+    *,
+    scope: str = "auto",
+    explicit: str | None = None,
+) -> tuple[str, str, str]:
+    """Return ``(model, route, reason)`` using task-aware routing when ``explicit`` is unset."""
+    if explicit and explicit.strip():
+        return explicit.strip(), "explicit", "specified model"
+    probe_client = LLMClient(cfg, prof)
+    try:
+        installed = probe_client.installed_models()
+    except LLMError:
+        installed = []
+    sel = select_model_for_task(
+        task,
+        installed,
+        prof,
+        mode="coding",
+        scope=scope,
+        override=cfg.model_override,
+    )
+    return sel.model, sel.route, sel.reason
+
+
 def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], cancel: threading.Event) -> CodingLoop:
+    from ogun.core.model_router import ROUTE_CANDIDATES
+
     cfg = OgunConfig.from_env()
-    client = LLMClient(cfg, hardware.probe(), model=req.model or None)
+    prof = hardware.probe()
+    model, route, reason = _auto_select_model(req.task, cfg, prof, scope=req.scope, explicit=req.model)
+    worker_client: LLMClient | None = None
+    primary_model = model
+
+    # Avoid 180-280s cold-load thrashing between two ~20 GB models on 12 GB GPUs:
+    # when the top reasoning architect (e.g. qwen3.6:35b-a3b-coding) is installed, keep it warm
+    # as the primary coding model unless an explicit worker_model is configured via OGUN_WORKER_MODEL.
+    if not req.model and not cfg.model_override and route == "fast_coding":
+        try:
+            installed = LLMClient(cfg, prof).installed_models()
+        except LLMError:
+            installed = []
+        architect_pick = cfg.architect_model or LLMClient.pick_model(ROUTE_CANDIDATES["hard_coding"], installed)
+        if architect_pick:
+            primary_model = architect_pick
+        if cfg.worker_model and cfg.worker_model != primary_model:
+            worker_client = LLMClient(cfg, prof, model=cfg.worker_model)
+            worker_client.fit_context()
+
+    model_label = f"{model} -> {primary_model}" if worker_client is not None else primary_model
+    sink(LoopEvent(Step.SCAN, f"auto-model: {model_label} ({route}: {reason})", 0, None,
+                   data={"model": model_label, "route": route, "reason": reason}))
+    client = LLMClient(cfg, prof, model=primary_model)
     profile = client.fit_context()
     if client.ctx_note:
         sink(LoopEvent(Step.SCAN, client.ctx_note, 0, None))
@@ -86,18 +139,29 @@ def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], can
     return CodingLoop(client, ws,
                       LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None,
                                  requirement_check=client.reasons(),
+                                 adversarial_check=client.reasons(), second_look=client.reasons(),
+                                 closing_message=True,
                                  num_ctx=profile.num_ctx, candidates=req.candidates or default_n(profile),
                                  mode=req.scope),
-                      on_event=sink, cancel=cancel, extensions=ExtensionBridge.from_root(OGUN_ROOT, ws))
+                      on_event=sink, cancel=cancel, extensions=ExtensionBridge.from_root(OGUN_ROOT, ws),
+                      worker_llm=worker_client)
 
 
 def default_engine_factory(model: str | None) -> SelfEvolutionEngine:
-    client = LLMClient(OgunConfig.from_env(), hardware.probe(), model=model or None)
+    cfg = OgunConfig.from_env()
+    prof = hardware.probe()
+    chosen, _, _ = _auto_select_model("refactor and upgrade reasoning architecture", cfg, prof,
+                                      scope="milestones", explicit=model)
+    client = LLMClient(cfg, prof, model=chosen)
     return SelfEvolutionEngine(OGUN_ROOT, llm=client)
 
 
 def default_toolsmith_factory(model: str | None) -> ToolSmith:
-    client = LLMClient(OgunConfig.from_env(), hardware.probe(), model=model or None)
+    cfg = OgunConfig.from_env()
+    prof = hardware.probe()
+    chosen, _, _ = _auto_select_model("build and test a new Ogun plugin tool", cfg, prof,
+                                      scope="milestones", explicit=model)
+    client = LLMClient(cfg, prof, model=chosen)
     return ToolSmith(OGUN_ROOT, llm=client)
 
 
@@ -291,6 +355,8 @@ class Controller:
         self._cancel = threading.Event()
         self._worker: threading.Thread | None = None
         self.last_outcome: CodingOutcome | None = None
+        self._qa_history: list[tuple[str, str]] = []
+        self._qa_repo: str = ""
 
     # ------------------------------------------------------------- commands
     def start(self, req: RunRequest) -> bool:
@@ -332,6 +398,21 @@ class Controller:
             self.queue.put(UiMessage("models", {"profile": prof, "installed": installed,
                                                 "preferred": preferred, "error": err}))
         threading.Thread(target=work, daemon=True, name="ogun-models").start()
+
+    def warm_up(self) -> None:
+        """Load the default coding model in the background when the app opens, so the first task starts quickly."""
+        def work() -> None:
+            cfg = OgunConfig.from_env()
+            prof = hardware.probe()
+            client = LLMClient(cfg, prof)
+            try:
+                installed = client.installed_models()
+            except LLMError:
+                return
+            if client.model in installed:
+                client.fit_context()
+                client.preload()
+        threading.Thread(target=work, daemon=True, name="ogun-warmup").start()
 
     def load_extensions(self) -> None:
         """(Re)read ogun.mcp.json, plugins/ and skills/ off the UI thread. Starts nothing."""
@@ -422,8 +503,16 @@ class Controller:
     def _run(self, req: RunRequest, cancel: threading.Event) -> None:
         loop: CodingLoop | None = None
         try:
+            if req.repo != self._qa_repo:
+                self._qa_history.clear()
+                self._qa_repo = req.repo
             loop = self.loop_factory(req, lambda ev: self.queue.put(UiMessage("event", ev)), cancel)
+            if hasattr(loop, "answer_history"):
+                loop.answer_history = list(self._qa_history)
             outcome = loop.run(req.task, req.files)
+            if outcome.final_response:
+                self._qa_history.append((req.task, (outcome.summary or outcome.final_response)[:1200]))
+                self._qa_history = self._qa_history[-4:]
             self.shutdown_extensions(loop)
             self.queue.put(UiMessage("done", outcome))
         except LLMError as exc:

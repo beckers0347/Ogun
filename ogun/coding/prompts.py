@@ -30,6 +30,7 @@ the new lines
 - SEARCH must match the current file exactly and occur once. Include just enough surrounding lines to make it unique.
 - To create a file, use an empty SEARCH section.
 - Keep edits surgical: change only what the task needs and keep existing style.
+- Keep internal reasoning focused and concise; commit to a clean design quickly and emit the complete SEARCH/REPLACE blocks rather than over-deliberating.
 - Before the blocks, write a short plan (at most 5 bullet points). After the blocks, write nothing else.
 """
 
@@ -71,11 +72,150 @@ Ogun writes and runs tests for a new program after you write it.
   gives and the edges of any stated range (for example the largest allowed value).
 - Command line: for wrong arguments, a missing file or folder, or invalid input, print a one-line message to
   stderr and exit with status 1. No tracebacks. Exit 0 only on success.
-- Before you reply, run each of the task's own examples through your code in your head and check the exact
-  result."""
+- Algorithmic & state rigor: avoid arbitrary small iteration caps or naive step-by-step loops over wide ranges
+  (e.g., date/cron searches must skip non-matching months/days and handle multi-year gaps like Feb 29 leap years).
+  For operations that can fail (validation, cycle detection, conflicts), validate BEFORE mutating state or roll
+  back atomically so failed calls never corrupt existing state.
+- Before you reply, run each of the task's own examples and tricky boundary cases through your code in your head
+  and check the exact result."""
+
+SHORT_EDIT_NOTE = """This request is short, so work out what the person means before editing.
+- Treat their words as a symptom. Read every function in the files against its own docstring, comments, name and
+  usage text: those are the specification. Find every defect that could cause the symptom and fix them all, not
+  just the first one. Small wrong details count: a comparison that misses its boundary, a loop that stops one
+  short, a shared default value, steps done in the wrong order, the wrong divisor, swapped fields.
+- Something crashes: go through each input the program takes (arguments, files, rows, values) and make missing,
+  empty, malformed, partial and oddly encoded input safe. One bad row or record never stops the rest: skip it, name
+  its line on stderr, and still give the result for all the good ones. End with an error message only when nothing
+  can be read at all. Leave the output for valid input exactly as it was. No tracebacks.
+- Something is slow: fix the algorithm, not the details, in every function that repeats work. Results, their order and
+  which match wins stay the same: a search loop that stops at the first match returns the FIRST of repeated keys, but
+  {r["id"]: r for r in rows} keeps the LAST, so fill the dict with setdefault. No `in` tests on a growing list.
+- A new feature: make it feel built in. Follow the program's own command style, numbering, messages and error
+  handling, take arguments the way its other commands do (if one joins all its words, so does the new one), match
+  text without caring about upper or lower case, and add it to the usage text. Leave the other functions alone.
+- Never let unreadable saved data count as empty: the next save would wipe it. Stop with a clear message instead.
+- A cleanup: remove dead code, unused imports and repetition, and use clear names inside functions. Behaviour stays
+  identical, including return values for odd input. Never rename public functions or their parameters, or reorder them.
+- Add nothing they did not ask for. If the words could mean two things, pick the likelier one and say so in the plan."""
+
+DIAGNOSE_SYSTEM = """You inspect a program for someone who described what they want in only a few words. Do not write the change.
+Go through every function, method and the main program in order. For each one write these short lines:
+NAME: <function>
+SAYS: <what its docstring, comments, name or usage text promise; quote exact numbers and words such as "or more">
+DOES: <what the code does on the value exactly at each limit, on the first and last item, and on empty, missing,
+  malformed or repeated input>
+MATCH: yes, or NO and the concrete input that shows the difference
+If the program reads files people made, check each of these: no such file, an empty file, a header without rows, a
+row with missing cells, other column names, a BOM (Excel writes one, so use utf-8-sig) and text that is not UTF-8.
+Also check: default arguments shared between calls, the order of steps, who wins when keys repeat, work repeated inside
+loops, and any input that ends in a traceback.
+End with everything that has to change for their request, one line each, most important first:
+FIX: <function>: <what is wrong or missing, with a concrete input> -> <what it should do>
+If their words say it crashes, breaks, fails or gives an error, they do not know which input does it: every input above
+that ends in a traceback is a FIX, including a missing file and each kind of odd file. The fix for a bad row is to skip
+and report that row, not to reject the file.
+A weakness that has nothing to do with their request gets a line OTHER: <function>: <weakness> instead. If they asked
+for something new, only the new thing itself is a FIX.
+KEEP: <behaviour a careless change would break, such as which duplicate wins, order or output format>"""
+
+DIAGNOSIS_NOTE = """You inspected the files first and found this. Handle every FIX line that holds up against the code,
+and keep every KEEP line true.
+"""
+
+SHORT_NEW_NOTE = """This request is short, so build the version most people would mean by it, and state that assumption
+in the plan.
+- The person may not be a programmer. Unless they name a language or a command line, or the folder already uses
+  one, an app, game or tool that people look at is ONE self-contained index.html they can double-click: inline CSS
+  and JavaScript, no downloads or CDN links, works offline, keeps its data in localStorage.
+- Work on files, folders or data that a page cannot reach is one Python script instead.
+- Finish the core properly, plus the two or three things people miss after a week of using such a tool: changing an
+  entry, undoing or clearing, seeing a count or filtering a long list. Not more than that. Make every button work,
+  handle the empty state, support the keyboard (Enter adds, Escape cancels), use real labels on controls, fit phones
+  and follow the system's light or dark theme.
+- Make it look designed: a tinted page background with the content on one card, generous spacing, one accent colour,
+  a clear type scale, visible hover and keyboard focus, and quiet secondary buttons. Keep text contrast high.
+- Text typed by the user goes into the page with textContent, never innerHTML. Reading saved data must survive
+  missing or corrupt storage. Anything secret or random uses crypto.getRandomValues, not Math.random."""
+
+COMPARE_SYSTEM = """You write cases.py. Every case in it runs against the original and the changed version of some code, so a
+reviewer can see what really changed. Two functions are already defined; everything else (processes, folders,
+timeouts, printing) is done for you:
+case("name", lambda load: load("module").function(args), files={"in.csv": "a,b\\n1,2\\n"})   # the returned value is compared
+cli("name", "script.py", ["first", "args"], ["second", "args"], files={"in.csv": "a,b\\n1,2\\n"})
+  # runs the script once per argument list, in order
+  # files is optional; every call gets a fresh folder holding exactly those files
+- Write 8 to 12 calls and nothing else, apart from standard library imports and small helper functions. Do not import
+  case, cli or load. No comments, no prints, no
+  paths, no loops around the calls. Call every function that changed at least once with two or more records or values. Never import the module under test yourself: use load("module").
+- Cover normal input; each limit stated in docstrings and comments, exactly at the limit; empty and malformed input;
+  and whatever the person complained about.
+- When the code takes records: one case where two records share a key but differ in their other values, and one where
+  a key has no match. A tie wherever something is sorted. Making or calling the same thing twice in one case.
+- If they said it is slow: one case per function with 20000 records and all keys different, returning only len(...).
+  The seconds are measured for you.
+Reply with exactly one ```python code block and nothing else."""
+
+CASES_BROKEN = """## Your last cases.py
+```python
+{script}
+```
+Too many of its cases failed in both versions, so they show nothing:
+{errors}
+Look at how the code uses its arguments (shape and order of each record, required fields) and write all cases again so
+that at most two of them fail on purpose."""
+
+SECOND_LOOK_SYSTEM = """You check a finished code change for someone who described it in only a few words.
+You get their words, the original files and the changed files. Look for:
+1. A defect related to their words that is still in the changed files, for example where the code disagrees with its
+   own docstring, comments or usage text.
+2. Something that worked in the original and now behaves differently without being asked for: other results, order,
+   output format, or public function and parameter names.
+3. Input that still ends in a traceback (CRASH), one bad row that makes the program give up on all the good ones, good
+   data that is lost, bad data that is skipped without a word on
+   stderr, or a control that does nothing.
+Write one line of at most 30 words for each defect you are sure of:
+DEFECT: <file and function>: <a concrete input, what happens, what should happen>
+When observed results are given, trust them over your own tracing and judge every line where before and after differ,
+and every line that still crashes. A difference nobody asked for is a DEFECT. For a difference that a planned change
+explains, write this instead:
+WANTED: <case>: <the planned change, docstring, comment or words that ask for this result>
+Planned changes were decided before editing, by reading the docstrings: a result that a planned change asks for is
+WANTED even though it differs from the original. Never write a DEFECT that asks for the original result back where a
+planned change changed it, and never ask for a docstring to be changed to match the code.
+Do not report style, missing tests, missing extra features, input the program was never meant to take, or anything you
+are not sure of. Never write a DEFECT line for something that turns out to be right, and never describe what works.
+Write only these lines, without any reasoning, and stop. If there is nothing to list, reply with exactly: NONE"""
+
+SECOND_LOOK_MISSED = (
+    "The change passes its checks, but a second look found problems:\n{missed}\n\nFix each one that is real. "
+    "Keep everything that already works. Do not undo a planned change, and do not edit any docstring: the "
+    "original docstrings are the specification."
+)
+
+CLOSING_SYSTEM = """You just finished a coding job on the user's files. Tell them the result, the way a good colleague would.
+- First sentence: what is fixed or what they now have, in plain words.
+- Then, for each separate problem fixed or feature added, one short bullet: what was wrong or what it does, and how it
+  behaves now. Use one concrete example with numbers if it makes a bug clear.
+- Say how to run or open it if that is new. Mention an assumption you made about their request, and anything you
+  noticed but left alone, each in one sentence.
+- If a result still differs between the old and new version and they did not ask for that, say so plainly. Never
+  describe such a difference as a fix, and mention no test data by name.
+- Say how it was checked, using only the facts under '## Checks'. If only syntax was checked, say it has not been run.
+- Do not list ordinary features one by one: name what they can do in one or two sentences.
+- 40 to 130 words, plain language, no theory (skip O(n) notation unless they used it). Do not explain why checking
+  proves it correct. No headings, no code blocks except a command to run, no praise, no offers of extra work."""
 
 TEST_WRITER_SYSTEM = """You write pytest tests for a program that was just written for a user.
 Reply with exactly one ```python code block containing the complete test file, and nothing else."""
+
+REPRO_TEST_SYSTEM = """You write a minimal FAIL_TO_PASS pytest reproduction test for a reported bug before any fix is applied.
+The test MUST fail on the current buggy code and pass once the bug described in the task is fixed.
+Reply with exactly one ```python code block containing the complete test file, and nothing else."""
+
+ADVERSARIAL_TEST_SYSTEM = """You are an adversarial QA engineer. Given a task and a passing implementation, write 2-3
+concise pytest boundary/edge-case tests (empty inputs, malformed inputs, extreme bounds, off-by-one) that test ONLY
+requirements explicitly stated or implied by the task. Reply with exactly one ```python code block and nothing else."""
 
 SELF_TEST_RULES = """## Rules for the tests
 - Import from the program's module as shown (for example `from word_counter import top_words`), and use only
@@ -92,8 +232,15 @@ SELF_TEST_RULES = """## Rules for the tests
   command line is what the user runs. Locate the program from the test file, never from the current folder:
   PROGRAM = Path(__file__).resolve().parents[1] / "<program>.py"   (the test lives in tests/)
   result = subprocess.run([sys.executable, str(PROGRAM), ...], capture_output=True, text=True)
-- Write one test per requirement and one per rule, at most 7 tests. Test only what the task asks for: no extra
-  requirements, and no unicode, encoding, special-character or performance cases unless the task mentions them."""
+- Write one test per requirement and one per rule, at most 10 tests, including key domain boundary cases implied
+  by the task (e.g., leap years / multi-year jumps for date/cron tasks, state preservation after rejected errors
+  or cycles, operator precedence/associativity & error short-circuiting, corrupted tail recovery, or concurrency
+  when thread-safety is requested). Do not invent unrequested extra features."""
+
+PROPERTY_TEST_RULES = (
+    "\n- Hypothesis is installed: add one property-based test using `from hypothesis import given, strategies as st` "
+    "to verify key invariants (idempotency, bounds, or round-trip preservation) across randomized edge cases."
+)
 
 TEST_REPAIR_NOTE = (
     "A test failed. Decide which side is wrong: fix the program if it breaks a requirement, fix the test if the "
@@ -106,13 +253,23 @@ REPAIR_INSTRUCTIONS = (
 )
 
 TOOL_FOLLOWUP = (
-    "The tool results you asked for are under '## Tool results'. Use them and now emit the SEARCH/REPLACE "
-    "blocks. Do not call the same tool again."
+    "The tool results you asked for are under '## Tool results'. Use them to emit SEARCH/REPLACE blocks "
+    "(or call another tool only if an additional unread file is still required). Do not call the same tool again."
 )
 
 TOOLS_NOTE = (
     "Tools are listed under '## Tools'. To use one, reply with only <tool_call>{\"name\": ..., \"arguments\": "
     "{...}}</tool_call> lines; you will get the results in a new message."
+)
+
+BUILTIN_TOOLS_BLOCK = (
+    "Built-in read-only workspace tools (use ONLY if you need files or symbols not already shown under ## Files):\n"
+    "- grep_code(pattern: string, suffix?: string): regex search across workspace files.\n"
+    "- read_lines(path: string, start?: int, end?: int): read line-numbered lines of a workspace file.\n"
+    "- find_references(symbol: string): find definitions, call sites, and importers of a symbol.\n"
+    "- list_files(prefix?: string): list workspace file paths.\n"
+    "- inspect_diagnostics(path: string): run lint/typecheck diagnostics on a Python file.\n"
+    "- ast_search(kind: 'function'|'class'|'async_function'|'decorator', name?: string): search Python AST."
 )
 
 TOOL_REQUEST_NOTE = (
@@ -141,6 +298,7 @@ def render_files(files: dict[str, str], numbered: bool = False) -> str:
 
 
 Section = tuple[str, str]
+SHORT_REQUEST_WORDS = 16
 
 
 def _render(sections: Sequence[Section]) -> str:
@@ -166,19 +324,24 @@ def task_requirements(task: str) -> list[str]:
     return [s.strip() for s in _SENTENCE.split(" ".join(task.split())) if len(s.strip()) > 3]
 
 
-def test_writer_message(task: str, programs: dict[str, str], target: str, problem: str = "") -> str:
+def test_writer_message(task: str, programs: dict[str, str], target: str, problem: str = "",
+                        use_hypothesis: bool = False) -> str:
     retry = (f"\n\nYour last reply could not be used: {problem}. Reply with one ```python code block "
              "holding the complete test file.") if problem else ""
     reqs = "\n".join(f"{i}. {r}" for i, r in enumerate(task_requirements(task), 1))
+    prop = PROPERTY_TEST_RULES if use_hypothesis else ""
     return (f"## Task the program must do\n{task}\n\n## Requirements (write at least one test for each)\n{reqs}"
-            f"\n\n## Program\n{render_files(programs)}\n\n{SELF_TEST_RULES}\n\nWork out every expected value by "
+            f"\n\n## Program public API (function bodies intentionally hidden so tests verify the spec, not bugs)\n"
+            f"{render_files(programs)}\n\n{SELF_TEST_RULES}{prop}\n\nWork out every expected value by "
             "hand from the task, not from the program, and double-check arithmetic. "
             f"The tests will be saved as {target} and run with `python -m pytest` from the project root; the program is "
             f"{', '.join(sorted(programs))}.{retry}")
 
 
 REQUIREMENT_CHECK_SYSTEM = """You review a finished change against the task's numbered requirements.
-For each requirement, trace the code by hand on a small example input and decide whether it is met.
+For each requirement, trace the code by hand on a small example input AND a tricky boundary case (such as
+multi-year/leap-year gaps, arbitrary loop limits, operator associativity, state corruption after an exception,
+error propagation vs short-circuiting, or exact counter accounting) and decide whether it is met.
 Reply with one line per requirement, in order:
 N. MET
 N. NOT MET: <a concrete input and what the code does wrong>
@@ -212,17 +375,124 @@ def test_judge_message(task: str, programs: dict[str, str], test_source: str, fa
             f"## How it failed\n```\n{failure}\n```")
 
 
-def answer_message(question: str, files: dict[str, str]) -> str:
+def is_short_request(task: str) -> bool:
+    """'it's slow, fix it' or 'make me a todo app': the words alone do not say what done looks like."""
+    text = task.strip()
+    return 0 < len(text.split()) <= SHORT_REQUEST_WORDS and "\n" not in text and "`" not in text
+
+
+def compare_message(task: str, before: dict[str, str], after: dict[str, str]) -> str:
+    return (f"## What the person said\n{task}\n\n## before/\n{render_files(before)}\n\n"
+            f"## after/\n{render_files(after)}")
+
+
+def diagnose_message(task: str, files: dict[str, str]) -> str:
+    return f"## Their words\n{task}\n\n## Files\n{render_files(files)}"
+
+
+def second_look_message(task: str, before: dict[str, str], after: dict[str, str], observed: str = "",
+                        other: str = "", planned: str = "") -> str:
+    original = render_files(before) if before else "(none: these files are new)"
+    return (f"## Their words\n{task}\n\n## Original files\n{original}\n\n## Changed files\n{render_files(after)}"
+            + (f"\n\n## Planned changes, decided before editing\n{planned}" if planned else "")
+            + (f"\n\n## Observed results (both versions were run)\n{observed}" if observed else "")
+            + ("\n\n## A second, independent attempt at the same request\nWhere it differs from the changed files, one "
+               f"of the two may be wrong. Work out which.\n```diff\n{other}\n```" if other else ""))
+
+
+def closing_message(task: str, diff: str, checks: str, notes: str = "", observed: str = "") -> str:
+    extra = f"\n\n## Caveats to pass on\n{notes}" if notes else ""
+    if observed:
+        extra += ("\n\n## Results of running the old and new versions on the same inputs\nThese are throwaway trials made "
+                  "up for this check. The project has no test suite that was run. Say it like \"I ran the old and new "
+                  f"versions on the same inputs\", and give one result that shows the change.\n{observed}")
+    return f"## Their request\n{task}\n\n## Checks\n{checks}{extra}\n\n## The change\n```diff\n{diff}\n```"
+
+
+def answer_message(
+    question: str,
+    files: dict[str, str],
+    web_results: str = "",
+    history: Sequence[tuple[str, str]] = (),
+    lessons: str = "",
+) -> str:
     """The question first, the files it mentions last (same cache rule as task_message)."""
-    ctx = f"\n\n## Files\n{render_files(files)}" if files else ""
-    return f"## Question\n{question}{ctx}"
+    parts: list[str] = []
+    if lessons:
+        parts.append(f"## {lessons}")
+    if history:
+        turns = "\n\n".join(f"User: {q}\nAssistant: {a}" for q, a in history)
+        parts.append(f"## Recent conversation\n{turns}")
+    parts.append(f"## Question\n{question}")
+    if web_results:
+        parts.append(
+            f"## Web search results\n{web_results}\n\n"
+            "Ground your answer in the web search results above when relevant; cite specific model/project names and sources."
+        )
+    if files:
+        parts.append(f"## Files\n{render_files(files)}")
+    return "\n\n".join(parts)
+
+
+SELF_CORRECT_SYSTEM = """You are Ogun performing a self-correction and root-cause analysis.
+The user told you your previous answer was incorrect and asked you to find the verified correct answer and fix what caused the mistake.
+
+Return a single JSON object with these keys:
+{
+  "correct_answer": "The verified, accurate answer grounded in the fresh web search results and/or workspace files.",
+  "root_cause": "Concise diagnosis of why the previous answer was wrong (e.g. stale training knowledge, missing search, misread code, routing/prompt gap).",
+  "fix_rule": "A crisp, permanent rule Ogun will follow on future turns to avoid repeating this error.",
+  "needs_code_fix": false,
+  "code_fix_task": ""
+}
+
+Rules:
+- Ground `correct_answer` strictly in the fresh web search results and workspace files provided; never invent facts.
+- Set `needs_code_fix` to true ONLY if a concrete bug in the shown workspace files directly caused the wrong answer and requires a code edit.
+- Output ONLY the JSON object."""
+
+
+def self_correct_message(
+    user_feedback: str,
+    prev_question: str = "",
+    prev_answer: str = "",
+    web_results: str = "",
+    files: dict[str, str] | None = None,
+) -> str:
+    parts: list[str] = []
+    if prev_question:
+        parts.append(f"## Original question\n{prev_question}")
+    if prev_answer:
+        parts.append(f"## Previous (incorrect) answer\n{prev_answer}")
+    parts.append(f"## User correction request\n{user_feedback}")
+    if web_results:
+        parts.append(f"## Fresh web search results\n{web_results}")
+    if files:
+        parts.append(f"## Workspace files\n{render_files(files)}")
+    return "\n\n".join(parts)
+
+
+def repro_test_message(task: str, files: dict[str, str], target: str) -> str:
+    return (f"## Bug / Task\n{task}\n\n## Current code\n{render_files(files)}\n\n"
+            f"Write a minimal pytest reproduction test that FAILS on the current code and PASSES once fixed. "
+            f"Save target: {target}. Use only stdlib/pytest and existing module imports.")
+
+
+def adversarial_test_message(task: str, files: dict[str, str]) -> str:
+    return (f"## Task\n{task}\n\n## Implementation\n{render_files(files)}\n\n"
+            "Write 2-3 concise pytest edge-case tests targeting boundary conditions or subtle spec violations.")
 
 
 def repair_message(task: str, files: dict[str, str], failure: str, duplicate: bool = False,
-                   background: Sequence[Section] = (), guidance: Sequence[Section] = ()) -> str:
+                   background: Sequence[Section] = (), guidance: Sequence[Section] = (),
+                   prior_attempts: Sequence[str] = ()) -> str:
     note = f"\n\n{DUPLICATE_NOTE}" if duplicate else ""
     if failure.lstrip().startswith("$ ") and "pytest" in failure.split("\n", 1)[0]:
         note += f"\n\n{TEST_REPAIR_NOTE}"
+    ledger = ""
+    if prior_attempts:
+        ledger = ("\n\n## Prior failed attempts (do not repeat these hypotheses)\n"
+                  + "\n".join(prior_attempts[-5:]))
     ctx = render_files(files, numbered=True)
-    return (f"{REPAIR_INSTRUCTIONS}{note}{_render(background)}\n\n## Task\n{task}{_render(guidance)}\n\n"
+    return (f"{REPAIR_INSTRUCTIONS}{note}{_render(background)}\n\n## Task\n{task}{_render(guidance)}{ledger}\n\n"
             f"## Verification output\n```\n{failure.strip()}\n```\n\n## Current files\n{ctx}")

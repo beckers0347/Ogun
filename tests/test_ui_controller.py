@@ -201,14 +201,14 @@ def test_app_renders_messages_with_fake_widgets():
     app = OgunApp.__new__(OgunApp)
     app.ctl = Controller()
     app.transcript, app.inspector = FakeText(), FakeText()
-    app.badge, app.status, app.model = FakeVar(), FakeVar(), FakeVar()
-    app.model_box, app.run_btn, app.stop_btn = FakeWidget(), FakeWidget(), FakeWidget()
+    app.badge, app.status = FakeVar(), FakeVar()
+    app.run_btn, app.stop_btn = FakeWidget(), FakeWidget()
     app._streamed, app._started = False, time.monotonic()
 
     prof = build_profile(12, 64, 12, "NVIDIA GeForce RTX 5070")
     app.handle(UiMessage("models", {"profile": prof, "installed": ["qwen2.5-coder:14b"],
                                     "preferred": "qwen2.5-coder:14b", "error": ""}))
-    assert app.badge.get().startswith("Tier 3") and app.model.get() == "qwen2.5-coder:14b"
+    assert app.badge.get().startswith("Tier 3")
 
     app.handle(UiMessage("event", LoopEvent(Step.PATCHING, "attempt 1/3", 1)))
     app.handle(UiMessage("event", LoopEvent(Step.RESPONSE, "1 block", 1, data={"text": "plan + edits"})))

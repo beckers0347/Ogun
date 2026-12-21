@@ -79,9 +79,12 @@ class Workspace:
         start = time.perf_counter()
         workdir = self.resolve(cwd) if cwd else self.root
         try:
-            # stdin is closed: a program that calls input() fails at once instead of hanging until the timeout
+            # stdin is closed: a program that calls input() fails at once instead of hanging until the timeout.
+            # PYTHONDONTWRITEBYTECODE prevents fast Best-of-N trials from importing stale .pyc files
+            # written within the same 1-second mtime granularity.
+            env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
             proc = subprocess.run(list(args), cwd=workdir, capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                                  timeout=timeout, encoding="utf-8", errors="replace")
+                                  timeout=timeout, encoding="utf-8", errors="replace", env=env)
             return CommandResult(tuple(args), proc.returncode, proc.stdout[-max_output:],
                                  proc.stderr[-max_output:], time.perf_counter() - start)
         except subprocess.TimeoutExpired as exc:

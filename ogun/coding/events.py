@@ -46,6 +46,7 @@ class Step(str, Enum):
     VERIFY_FAILED = "verify_failed"
     CANDIDATE = "candidate"              # Best-of-N selection (data["scores"])
     ROLLBACK = "rollback"
+    SUMMARY = "summary"                  # closing message for the user (data["text"])
     CANCELLED = "cancelled"
 
 

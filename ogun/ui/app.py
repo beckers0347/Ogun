@@ -134,7 +134,6 @@ class OgunApp:
         self.ctl = controller or Controller()
         self.settings = load_settings()
         self.repo = tk.StringVar(value=self.settings.get("repo") or os.getcwd())
-        self.model = tk.StringVar(value=self.settings.get("model", ""))
         self.test_cmd = tk.StringVar(value=self.settings.get("test_command", ""))
         self.scope = tk.StringVar(value=self.settings.get("scope", "Auto"))
         self.upgrade_dialog: UpgradeDialog | None = None
@@ -159,11 +158,8 @@ class OgunApp:
         top.pack(fill="x")
         ttk.Label(top, text="Project", style="Muted.TLabel").grid(row=0, column=0, sticky="w", padx=(0, 8))
         ttk.Label(top, textvariable=self.repo, style="Path.TLabel").grid(row=0, column=1, sticky="ew")
-        ttk.Button(top, text="Browse…", command=self.browse).grid(row=0, column=2, padx=(8, 16))
-        ttk.Label(top, text="Model", style="Muted.TLabel").grid(row=0, column=3, padx=(0, 8))
-        self.model_box = ttk.Combobox(top, textvariable=self.model, width=28)
-        self.model_box.grid(row=0, column=4)
-        ttk.Label(top, textvariable=self.badge, style="Badge.TLabel").grid(row=0, column=5, padx=(12, 0))
+        ttk.Button(top, text="Browse…", command=self.browse).grid(row=0, column=2, padx=(8, 12))
+        ttk.Label(top, textvariable=self.badge, style="Badge.TLabel").grid(row=0, column=3, padx=(4, 0))
         top.columnconfigure(1, weight=1)
 
         row2 = ttk.Frame(self.root, padding=(12, 4, 12, 8))
@@ -315,7 +311,7 @@ class OgunApp:
         if not Path(self.repo.get()).is_dir():
             messagebox.showerror("Ogun", f"Project folder not found:\n{self.repo.get()}")
             return
-        req = RunRequest(task=task, repo=self.repo.get(), model=self.model.get().strip() or None,
+        req = RunRequest(task=task, repo=self.repo.get(), model=None,
                          test_command=self.test_cmd.get().strip() or None,
                          scope=SCOPES.get(self.scope.get(), "auto"))
         if self.ctl.start(req):
@@ -328,7 +324,7 @@ class OgunApp:
             self.status.set(f"Running in {req.repo}")
             self._render_roadmap()
             self.tabs.select(0)
-            save_settings({"repo": req.repo, "model": self.model.get(), "test_command": self.test_cmd.get(),
+            save_settings({"repo": req.repo, "test_command": self.test_cmd.get(),
                            "scope": self.scope.get()})
 
     def stop(self) -> None:
@@ -386,12 +382,12 @@ class OgunApp:
             if not text or not text.strip():
                 return
             need = ToolNeed.from_description(text)
-        if self.ctl.propose_tool(need, self.model.get().strip() or None):
+        if self.ctl.propose_tool(need, None):
             self.upgrade_btn.configure(state="disabled")
             self.status.set(f"Writing tool '{need.name}' (nothing is installed or run until you approve)…")
 
     def review_upgrade(self) -> None:
-        if self.ctl.propose_upgrade(self.model.get().strip() or None):
+        if self.ctl.propose_upgrade(None):
             self.upgrade_btn.configure(state="disabled")
             self.status.set("Preparing a reasoning upgrade proposal (reads failure logs, changes nothing)…")
 
@@ -416,9 +412,6 @@ class OgunApp:
         if msg.kind == "models":
             info = msg.payload
             self.badge.set(tier_badge(info["profile"]))
-            self.model_box.configure(values=info["installed"])
-            if not self.model.get() or (info["installed"] and self.model.get() not in info["installed"]):
-                self.model.set(info["preferred"])
             if info["error"]:
                 self.status.set("Ollama not reachable: start it with  ollama serve")
         elif msg.kind == "event":
@@ -514,6 +507,8 @@ class OgunApp:
             reason = next((ln.strip() for ln in out.verify_output.splitlines() if ln.strip()), "verification failed")
             self._append(self.transcript, f"✗ No change was kept: {reason[:300]}\n"
                                           "  (details in the Verification & Critic tab)\n\n", "fail")
+        if out.summary:
+            self._append(self.transcript, out.summary.rstrip() + "\n\n", "model")
         for note in out.notes:
             self._append(self.transcript, f"⚠ {note}\n", "warn")
         if self.ctl.tool_requests:
@@ -605,7 +600,7 @@ class UpgradeDialog:
 def main(argv: list[str] | None = None) -> int:
     try:
         root = tk.Tk()
-        OgunApp(root)
+        OgunApp(root).ctl.warm_up()
         root.mainloop()
         return 0
     except Exception:  # noqa: BLE001 - pythonw has no console, so leave a trace somewhere visible

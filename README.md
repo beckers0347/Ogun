@@ -66,6 +66,11 @@ All three load lazily, and none of them adds text to the static system prompt.
 | 2 | 16–24 GB RAM or 6–8 GB VRAM | qwen3-coder:7b, qwen2.5-coder:7b | 8192 |
 | 3 | 32 GB+ RAM or 12 GB+ VRAM | qwen3-coder:30b-a3b, qwen3-coder:14b, qwen3-coder:30b, qwen2.5-coder:14b | 16384 |
 
+With 32 GB+ RAM and `qwen3.6:35b-a3b-coding` installed, the desktop apps use that one model for chat and coding
+(images still go to a vision model). It is split between GPU and CPU, and swapping it out for a smaller model costs
+minutes when the models are on a hard disk. The apps load it in the background when they open. A trained `ogun-chat`
+model takes over chat when installed.
+
 `num_thread` is capped at physical cores. For a smaller, cache-friendly KV cache, start the
 Ollama server with `OLLAMA_FLASH_ATTENTION=1` and `OLLAMA_KV_CACHE_TYPE=q8_0`.
 
@@ -118,6 +123,19 @@ Each task runs Interpret -> (Research) -> Plan -> Patch -> Verify -> Debug/Modif
   short summaries of earlier ones plus a ranked repo map, never the earlier transcripts. A final
   integration run executes every test the build created. If a milestone fails, it is rolled
   back and the verified ones are kept.
+- **Short requests** ("it's slow, fix it", "make me a todo app"): with a reasoning model, Ogun treats the words
+  as a symptom and first checks every function against its own docstring and usage text (the list of planned changes).
+  After the checks pass, the model writes about ten trial inputs and `ogun/coding/side_by_side.py` runs the old and
+  the new Python code on them, plus variations and, for command line tools, damaged input files (byte order mark, old
+  encoding, empty, cut off, missing). A reviewer then judges only what really differs or still crashes. Trials run on
+  copies in a temporary folder with time limits. That is not a sandbox: code that writes outside its folder still does,
+  so code using network, processes or deletion never gets made-up input. An app with no language
+  named becomes one self-contained `index.html`; its scripts are parsed with `node --check` when Node is installed,
+  but the page is not opened in a browser.
+- **Thinking limits**: on short requests a reply that is still hidden reasoning after a set length is asked for again
+  without thinking, and direct replies have a maximum length, so one stuck reply cannot hold up a job for long.
+- **Closing message**: a finished run ends with a short report: what was wrong or built, what was assumed and how it
+  was checked.
 - **Best-of-N**: tier 3 machines try 2 candidates per attempt and keep the best-scoring one
   (`--candidates N` overrides).
 - **Prompt size**: every prompt is fitted to the model's context window (`num_ctx` from the
@@ -164,6 +182,44 @@ Sources (all ungated, no Hugging Face token needed):
 
 Refusal-style answers are dropped during curation. Local fail-to-pass pairs in
 `training/data/dpo_pairs.jsonl` are merged into the DPO set. All data under `training/data/` is git-ignored.
+
+## Ogun ChatBot (`ogun/chat/`)
+
+Standalone conversational assistant built from scratch on `ogun/core` only (zero imports from `ogun/coding` or `ogun/reasoning`, verified by `python -m ogun.core.boundary_check` and `tests/test_chat.py`).
+
+### Use
+
+```
+python -m ogun.chat                                    # interactive chat REPL
+python -m ogun.chat "Compare Stoicism and Pragmatism"  # one-shot
+python -m ogun.cli --mode chat --effort deep --style deep
+python -m ogun.cli --mode chat --gui                   # desktop ChatBot app (or Launch_Ogun_Chat.bat)
+```
+
+Features:
+- **Adaptive effort routing** (`auto` / `quick` / `standard` / `deep`): simple turns stream immediately; complex prompts use deep thinking (`<think>` separation), optional Best-of-N scoring (`--candidates N`), and editorial Critique -> Revise refinement.
+- **Conversation memory**: token-budgeted context assembly with automatic rolling summarization, persistent JSON sessions (`/sessions`, `/load`, `/export`), and cross-session user memory (`/remember`, `/memory`, `/forget`).
+- **Self-edit**: with a reasoning model, `standard` answers are drafted, edited once against a checklist and only then
+  shown (`ChatConfig.review_efforts`; an empty tuple turns it off). Plain lookups skip it.
+- **Checked figures**: money and percentage questions go through the calculator (including `savings`, `savings_table`
+  and `loan_payment`); the self-edit is given any figure the calculator did not produce, to remove or replace it.
+- **Safe built-in tools**: AST-based `calculator` (no `eval`), `datetime_now`, `read_document`, plus optional `ogun.core` plugins/MCP/skills.
+- **Local DPO feedback loop**: `/retry` + `/good` or `/bad` (or 👍 / 👎 in the desktop app) saves preference pairs to `~/.ogun/chat/dpo_pairs.jsonl`.
+
+### Chat Training (20 ungated open-source datasets)
+
+```
+pip install datasets
+python -m ogun.chat.training.ingest --limit 5              # verify each source first
+python -m ogun.chat.training.ingest --preset standard      # quick (~30k), standard (~220k), max (~630k+)
+python -m ogun.chat.training.curate
+python -m ogun.chat --train-dry-run
+pip install unsloth trl
+python -m ogun.chat.training.train_and_export
+ollama create ogun-chat -f training/chat_data/exports/ogun-chat/Modelfile
+```
+
+Streams from 20 ungated Hugging Face datasets across **general multi-turn chat** (`ultrachat_200k`, `smoltalk`, `tulu-3-sft-mixture`, `OpenHermes-2.5`, `SlimOrca`, `Magpie-Pro-300K-Filtered`, `WizardLM_evol_instruct_V2_196k`, `Capybara`), **deep reasoning & math** (`OpenThoughts-114k`, `Bespoke-Stratos-17k`, `MetaMathQA`, `OpenMathInstruct-2`), **creative writing** (`writingprompts`), **tool calling** (`hermes-function-calling-v1`, `glaive-function-calling-v2`), and **DPO preference alignment** (`ultrafeedback_binarized`, `tulu-3-8b-preference-mixture`, `distilabel-capybara-dpo-7k-binarized`, `distilabel-intel-orca-dpo-pairs`, `Snorkel-Mistral-PairRM-DPO-Dataset`), followed by Unsloth 4-bit QLoRA **SFT -> DPO -> GRPO** and GGUF + Ollama `Modelfile` export.
 
 ## Tests
 

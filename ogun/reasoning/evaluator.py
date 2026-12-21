@@ -16,6 +16,8 @@ Ties go to the smaller diff, then the lower candidate id.
 
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Sequence
 from dataclasses import dataclass, field
 
 from ogun.core.types import HardwareProfile
@@ -71,6 +73,9 @@ class CandidateEvaluator:
             parts["tests"] = max(0.0, min(1.0, (c.tests_passed or 0) / c.tests_total))
         elif c.tests_ok is not None:
             parts["tests"] = 1.0 if c.tests_ok else 0.0
+        elif c.lint_ok is False:
+            # Lint failed before tests could run: never award free test credit.
+            parts["tests"] = 0.0
         else:
             parts["tests"] = 1.0 if c.syntax_ok else 0.0  # no tests configured: do not punish
         parts["plan"] = plan_adherence(c.files_changed, plan)
@@ -90,12 +95,51 @@ class CandidateEvaluator:
             raise ValueError("no candidates to evaluate")
         return self.rank(candidates, plan)[0]
 
+    def select_by_voting(
+        self,
+        candidates: list[Candidate],
+        test_matrix: dict[int, Sequence[bool]],
+        plan: ExecutionPlan | None = None,
+    ) -> CandidateScore:
+        """Execution-guided selection combining deterministic scores with cross-test majority voting."""
+        ranked = cross_test_vote(candidates, test_matrix, evaluator=self, plan=plan)
+        if not ranked:
+            raise ValueError("no candidates to evaluate")
+        return ranked[0]
+
+
+def cross_test_vote(
+    candidates: list[Candidate],
+    test_matrix: dict[int, Sequence[bool]],
+    evaluator: CandidateEvaluator | None = None,
+    plan: ExecutionPlan | None = None,
+) -> list[CandidateScore]:
+    """Rank candidates by combining static/test score with N x M cross-test consensus."""
+    if not candidates:
+        return []
+    ev = evaluator or CandidateEvaluator(len(candidates))
+    sigs = {c.id: tuple(bool(x) for x in test_matrix.get(c.id, ())) for c in candidates}
+    cluster_counts = Counter(s for s in sigs.values() if s and any(s))
+    n_cands = max(1, len(candidates))
+    scored: list[CandidateScore] = []
+    for c in candidates:
+        base = ev.score(c, plan)
+        sig = sigs[c.id]
+        pass_rate = (sum(sig) / len(sig)) if sig else base.total
+        consensus = (cluster_counts.get(sig, 0) / n_cands) if sig and any(sig) else 0.0
+        combined = round(0.60 * base.total + 0.25 * pass_rate + 0.15 * consensus, 6)
+        parts = dict(base.breakdown)
+        parts["vote_pass_rate"] = round(pass_rate, 4)
+        parts["vote_consensus"] = round(consensus, 4)
+        scored.append(CandidateScore(c, combined, parts))
+    return sorted(scored, key=lambda s: (-s.total, s.candidate.changed_lines, s.candidate.id))
+
 
 def plan_adherence(files: list[str], plan: ExecutionPlan | None) -> float:
     if plan is None or not plan.target_files:
         return 1.0
-    planned = {p.replace("\\", "/") for p in plan.target_files}
-    changed = {f.replace("\\", "/") for f in files}
+    planned = {(n[2:] if n.startswith("./") else n) for p in plan.target_files for n in (p.replace("\\", "/"),)}
+    changed = {(n[2:] if n.startswith("./") else n) for f in files for n in (f.replace("\\", "/"),)}
     if not changed:
         return 0.0
     covered = len(changed & planned) / len(planned)

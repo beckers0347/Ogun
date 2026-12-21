@@ -70,3 +70,15 @@ def test_path_escape_blocked(ws):
     assert not res.ok and "escapes" in res.error
     with pytest.raises(WorkspaceError):
         ws.resolve("../../etc/passwd")
+
+
+def test_a_sentence_above_a_block_is_not_a_file_name(tmp_path):
+    (tmp_path / "report.py").write_text("def total(rows):\n    return sum(rows)\n", encoding="utf-8")
+    reply = ("So I need to handle empty rows.\n\n```python\n<<<<<<< SEARCH\ndef total(rows):\n    return sum(rows)\n=======\n"
+             "def total(rows):\n    return sum(rows or [])\n>>>>>>> REPLACE\n```\n")
+    result = Patcher(Workspace(tmp_path)).apply_text(reply)
+    assert result.ok and result.files == ["report.py"] and [p.name for p in tmp_path.iterdir()] == ["report.py"]
+    (tmp_path / "copy.py").write_text("def total(rows):\n    return sum(rows)\n", encoding="utf-8")
+    (tmp_path / "report.py").write_text("def total(rows):\n    return sum(rows)\n", encoding="utf-8")
+    unsure = Patcher(Workspace(tmp_path)).apply_text(reply)
+    assert not unsure.ok and "no file name" in unsure.error

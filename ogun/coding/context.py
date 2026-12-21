@@ -18,6 +18,8 @@ CHARS_PER_TOKEN = 3.5
 
 # Maximum share of the budget per section title; unknown titles get DEFAULT_SHARE.
 SHARES: dict[str, float] = {
+    "What a short request needs": 0.15,
+    "What the inspection found": 0.15,
     "Project": 0.06,
     "Stack": 0.06,
     "Completed milestones": 0.12,

@@ -1,0 +1,27 @@
+{
+  "mcpServers": {
+    "serena": {
+      "enabled": false,
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/oraios/serena",
+        "serena",
+        "start-mcp-server",
+        "--context",
+        "ide-assistant"
+      ],
+      "description": "LSP-backed semantic symbol search, go-to-definition, and references (30+ languages)"
+    },
+    "ast-grep": {
+      "enabled": false,
+      "command": "uvx",
+      "args": [
+        "--from",
+        "git+https://github.com/ast-grep/ast-grep-mcp",
+        "ast-grep-server"
+      ],
+      "description": "Structural AST code search and pattern matching across languages"
+    }
+  }
+}

@@ -8,6 +8,7 @@ and merged with deterministic defaults, so a plan always comes back.
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Sequence
 
@@ -21,7 +22,10 @@ from ogun.core.workspace import Workspace, WorkspaceError
 from . import prompts
 from .schema import ExecutionPlan, Milestone, ResearchBrief, extract_json
 
-_PATH = re.compile(r"(?<![\w/.-])([\w.-]+(?:/[\w.-]+)*\.(?:py|pyi|md|json|toml|yaml|yml|txt|cfg|ini|js|ts|html|css))\b")
+_PATH = re.compile(
+    r"(?<![\w/.-])([\w.-]+(?:/[\w.-]+)*\.(?:py|pyi|md|json|toml|yaml|yml|txt|cfg|ini|js|jsx|ts|tsx|html|css|"
+    r"rs|go|c|h|cc|cpp|hpp|cs|java|kt|lua|sh|sql))\b"
+)
 
 EDGE_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(file|path|load|save|read|write|open)\b", re.I),
@@ -33,6 +37,20 @@ EDGE_HINTS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\b(thread|async|concurren\w*|parallel)\b", re.I), "Concurrent access and cancellation"),
     (re.compile(r"\b(unicode|text|string|encod\w*)\b", re.I), "Non-ASCII text and mixed line endings"),
 )
+
+
+PLAN_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "target_files": {"type": "array", "items": {"type": "string"}},
+        "caller_impacts": {"type": "array", "items": {"type": "string"}},
+        "edge_cases": {"type": "array", "items": {"type": "string"}},
+        "required_extensions": {"type": "array", "items": {"type": "string"}},
+        "verification_steps": {"type": "array", "items": {"type": "string"}},
+        "steps": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["target_files", "steps"],
+}
 
 
 class ExecutionPlanner:
@@ -84,11 +102,20 @@ class ExecutionPlanner:
 
         drafted = None
         if self.llm is not None:
-            context = "\n\n".join(f"### {p}\n```\n{c}\n```" for p, c in sorted(context_files.items()))
+            # Cap total context included in the planning prompt so ## Task is never pushed past num_ctx.
+            per_file = max(1200, 12000 // max(1, len(context_files)))
+            parts = []
+            for p, c in sorted(context_files.items()):
+                body = c if len(c) <= per_file else (c[: per_file * 2 // 3] + "\n[... truncated ...]\n" + c[-(per_file // 3):])
+                parts.append(f"### {p}\n```\n{body}\n```")
+            context = "\n\n".join(parts)
             acceptance = "\n".join(f"- {a}" for a in milestone.acceptance) if milestone else ""
-            msg = prompts.plan_message(text, context, "\n".join(caller_impacts), catalog, acceptance)
-            reply = self.llm.chat([Message("system", prompts.PLANNER_SYSTEM), Message("user", msg)],
-                                  temperature=self.temperature)
+            msg = prompts.plan_message(text, context, "\n".join(caller_impacts[:20]), catalog, acceptance)
+            kwargs: dict = {"temperature": self.temperature}
+            params = inspect.signature(self.llm.chat).parameters
+            if "json_schema" in params or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()):
+                kwargs["json_schema"] = PLAN_SCHEMA
+            reply = self.llm.chat([Message("system", prompts.PLANNER_SYSTEM), Message("user", msg)], **kwargs)
             drafted = extract_json(reply)
 
         fallback = self._heuristic(text, milestone, context_files, caller_impacts, known)
@@ -123,10 +150,16 @@ class ExecutionPlanner:
             v = d.get(key) or []
             return [str(x).strip() for x in (v if isinstance(v, list) else [v]) if str(x).strip()]
 
-        targets = [t.replace("\\", "/") for t in strs("target_files")]
-        rejected = [t for t in targets if not self._inside(t)]
-        targets = [t for t in targets if t not in rejected] or fallback.target_files
-        exts = [e for e in strs("required_extensions") if e in known]  # never invent extensions
+        raw_targets = [t.replace("\\", "/") for t in strs("target_files")]
+        rejected = [t for t in raw_targets if not self._inside(t)]
+        targets = [t[2:] if t.startswith("./") else t for t in raw_targets if t not in rejected] or fallback.target_files
+        known_by_bare = {k.split(":", 1)[1]: k for k in known if ":" in k}
+        exts = []
+        for e in strs("required_extensions"):
+            if e in known:
+                exts.append(e)
+            elif e in known_by_bare:
+                exts.append(known_by_bare[e])
         plan = ExecutionPlan(
             task=text, target_files=_dedupe(targets),
             caller_impacts=_dedupe(strs("caller_impacts") + fallback.caller_impacts),

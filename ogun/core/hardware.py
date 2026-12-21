@@ -103,7 +103,7 @@ def gpu_vram_gb() -> tuple[float, str | None]:
 
 
 # Context sizes tried from the largest the tier allows down to the smallest useful one.
-CTX_STEPS: tuple[int, ...] = (32768, 24576, 16384, 12288, 8192, 6144, 4096)
+CTX_STEPS: tuple[int, ...] = (65536, 49152, 32768, 24576, 16384, 12288, 8192, 6144, 4096)
 MIN_CTX = 4096
 # Bytes per KV-cache element for OLLAMA_KV_CACHE_TYPE (q8_0/q4_0 include their block scales).
 KV_BYTES: dict[str, float] = {"f16": 2.0, "q8_0": 34 / 32, "q4_0": 18 / 32}

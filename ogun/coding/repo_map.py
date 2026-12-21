@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import ast
 import importlib
+import math
 import os
 import re
 from collections import Counter, defaultdict
@@ -39,6 +40,7 @@ LANGUAGES: dict[str, str] = {
 MAX_FILE_BYTES = 400_000
 CHARS_PER_TOKEN = 3.5
 _IDENT = re.compile(r"\b[A-Za-z_][A-Za-z0-9_]*\b")
+_CAMEL = re.compile(r"[A-Z]?[a-z]+|[A-Z]+(?=[A-Z][a-z]|\b)|\d+")
 _KEYWORDS = frozenset(
     "if else elif for while do switch case return break continue try catch finally throw throws new delete "
     "class struct enum union interface trait impl fn function def lambda async await yield import from export "
@@ -47,6 +49,23 @@ _KEYWORDS = frozenset(
     "and or not in is as with pass raise global nonlocal local then end elseif repeat until typeof instanceof "
     "sizeof template typename virtual override sealed readonly get set where match loop ref out params unsafe "
     "extern crate type dyn move".split())
+
+
+def _subtokens(text: str) -> set[str]:
+    """Split snake_case, camelCase, and prose into lowercase stems (len >= 3) for lexical matching."""
+    out: set[str] = set()
+    for ident in _IDENT.findall(text):
+        low = ident.lower()
+        if len(low) >= 3 and low not in _KEYWORDS:
+            out.add(low)
+        for part in ident.split("_"):
+            for piece in _CAMEL.findall(part):
+                p = piece.lower()
+                if len(p) >= 3 and p not in _KEYWORDS:
+                    out.add(p)
+                    if p.endswith("s") and len(p) > 4:
+                        out.add(p[:-1])
+    return out
 
 
 @dataclass(frozen=True)
@@ -90,7 +109,13 @@ class _PyVisitor(ast.NodeVisitor):
         return ".".join([n for n, _ in self.stack] + [name])
 
     def _def(self, node: Any, name: str, kind: str) -> None:
-        sig = self.lines[node.lineno - 1].strip() if 0 < node.lineno <= len(self.lines) else name
+        if 0 < node.lineno <= len(self.lines):
+            body_first = node.body[0].lineno if getattr(node, "body", None) else node.lineno + 1
+            header_end = min(len(self.lines), max(node.lineno, body_first - 1), node.lineno + 5)
+            parts = [self.lines[i - 1].strip() for i in range(node.lineno, header_end + 1)]
+            sig = " ".join(p for p in parts if p and not p.startswith("#"))
+        else:
+            sig = name
         self.index.symbols.append(Symbol(self._qual(name), kind, self.rel, node.lineno,
                                          getattr(node, "end_lineno", node.lineno) or node.lineno, sig[:160]))
         self.stack.append((name, kind))
@@ -100,11 +125,11 @@ class _PyVisitor(ast.NodeVisitor):
     def visit_ClassDef(self, node: ast.ClassDef) -> None:
         self._def(node, node.name, "class")
 
-    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+    def visit_FunctionDef(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
         kind = "method" if self.stack and self.stack[-1][1] == "class" else "function"
         self._def(node, node.name, kind)
 
-    visit_AsyncFunctionDef = visit_FunctionDef  # type: ignore[assignment]
+    visit_AsyncFunctionDef = visit_FunctionDef
 
     def visit_Call(self, node: ast.Call) -> None:
         func = node.func
@@ -245,7 +270,7 @@ def _import_names(spec: str) -> set[str]:
 def index_regex(rel: str, source: str, lang: str) -> FileIndex:
     idx = FileIndex(lang, backend="regex")
     clean = _COMMENTS.get(lang, _COMMENTS["cpp"]).sub(lambda m: "\n" * m.group(0).count("\n"), source)
-    clean = _STRINGS.sub('""', clean) if lang != "python" else clean
+    clean = _STRINGS.sub(lambda m: '""' + "\n" * m.group(0).count("\n"), clean) if lang != "python" else clean
     lines = source.splitlines()
     seen: set[tuple[str, int]] = set()
     for kind, rx in _DEFS.get(lang, []):
@@ -476,7 +501,7 @@ class RepoMap:
         rel = self.ws.rel(path)
         st = path.stat()
         hit = self._cache.get(rel)
-        if hit and hit[0] == st.st_mtime and hit[1] == st.st_size:
+        if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
             return hit[2]
         if st.st_size > MAX_FILE_BYTES:
             idx = FileIndex(lang, error=f"{rel}: skipped (larger than {MAX_FILE_BYTES} bytes)", backend="skipped")
@@ -494,7 +519,7 @@ class RepoMap:
                         idx = None
                 if idx is None:
                     idx = index_regex(rel, source, lang)
-        self._cache[rel] = (st.st_mtime, st.st_size, idx)
+        self._cache[rel] = (st.st_mtime_ns, st.st_size, idx)
         return idx
 
     def refresh(self) -> dict[str, FileIndex]:
@@ -508,22 +533,26 @@ class RepoMap:
         return seen
 
     # ------------------------------------------------------------- queries
-    def find_symbols(self, query: str, exact: bool = False) -> list[Symbol]:
+    def find_symbols(self, query: str, exact: bool = False,
+                     files: dict[str, FileIndex] | None = None) -> list[Symbol]:
         q = query.lower()
         out = []
-        for idx in self.refresh().values():
+        index_map = files if files is not None else self.refresh()
+        for idx in index_map.values():
             for sym in idx.symbols:
                 short = re.split(r"::|\.|:", sym.name)[-1]
                 if (exact and (sym.name == query or short == query)) or (not exact and q in sym.name.lower()):
                     out.append(sym)
         return sorted(out, key=lambda s: (s.file, s.line))
 
-    def find_callers_and_impacts(self, name: str) -> dict[str, list]:
+    def find_callers_and_impacts(self, name: str,
+                                 files: dict[str, FileIndex] | None = None) -> dict[str, list]:
         """Call sites of ``name`` and files that import it (impact radius of a change)."""
         short = re.split(r"::|\.|:", name)[-1]
         callers: list[CallSite] = []
         importers: list[str] = []
-        for rel, idx in self.refresh().items():
+        index_map = files if files is not None else self.refresh()
+        for rel, idx in index_map.items():
             callers.extend(c for c in idx.calls if c.callee == short)
             if short in idx.imports:
                 importers.append(rel)
@@ -533,55 +562,222 @@ class RepoMap:
         return [idx.error for idx in self.refresh().values() if idx.error and idx.backend != "skipped"]
 
     # ------------------------------------------------------------- ranking
-    def rank(self, query: str = "", limit: int | None = None) -> list[RankedFile]:
-        files = self.refresh()
+    def pagerank_scores(
+        self,
+        files: dict[str, FileIndex],
+        personalization: dict[str, float],
+        damping: float = 0.85,
+        iterations: int = 20,
+        idf_dampen_hubs: bool = False,
+    ) -> dict[str, float]:
+        """Personalized PageRank over the file symbol-reference and import graph."""
+        nodes = list(files)
+        if not nodes:
+            return {}
         defined_in: dict[str, set[str]] = defaultdict(set)
+        stem_to_files: dict[str, set[str]] = defaultdict(set)
         for rel, idx in files.items():
+            p_obj = Path(rel)
+            stem = p_obj.stem
+            stem_to_files[stem].add(rel)
+            stem_to_files[rel.rsplit(".", 1)[0].replace("/", ".")].add(rel)
+            if stem in ("__init__", "index", "mod") and p_obj.parent.name:
+                stem_to_files[p_obj.parent.name].add(rel)
+                stem_to_files[p_obj.parent.as_posix().replace("/", ".")].add(rel)
             for s in idx.symbols:
                 defined_in[re.split(r"::|\.|:", s.name)[-1]].add(rel)
 
-        # symbol weight = number of other files that reference it (plus a little for raw counts)
-        sym_weight: dict[tuple[str, str], float] = {}
-        for name, owners in defined_in.items():
-            for owner in owners:
-                # A file that defines its own copy of the name is not referencing this one.
-                referencing = [(rel, idx.refs.get(name, 0)) for rel, idx in files.items()
-                               if rel not in owners and idx.refs.get(name, 0) > 0]
-                sym_weight[(owner, name)] = len(referencing) + 0.1 * sum(min(n, 10) for _, n in referencing)
+        # Count distinct files referencing each target so seeded walks can IDF-downweight universal hubs (e.g. logger).
+        referrers: dict[str, set[str]] = defaultdict(set)
+        raw_edges: list[tuple[str, str, float]] = []
+        for src, idx in files.items():
+            for imp in idx.imports:
+                for dst in stem_to_files.get(imp, ()):
+                    if dst != src:
+                        referrers[dst].add(src)
+                        raw_edges.append((src, dst, 2.0))
+            for tok, count in idx.refs.items():
+                owners = defined_in.get(tok)
+                if not owners or src in owners:
+                    continue
+                w = min(count, 5) * 0.5 / len(owners)
+                for dst in owners:
+                    referrers[dst].add(src)
+                    raw_edges.append((src, dst, w))
 
-        q_tokens = {t.lower() for t in _IDENT.findall(query) if len(t) > 2 and t.lower() not in _KEYWORDS}
+        edges: dict[str, dict[str, float]] = {rel: defaultdict(float) for rel in nodes}
+        for src, dst, w in raw_edges:
+            if idf_dampen_hubs:
+                deg = len(referrers[dst])
+                w_fwd = w / (1.0 + math.log(1.0 + deg) ** 2)
+                w_rev = (w * 0.45) / (1.0 + math.log(1.0 + len(referrers[src])) ** 2)
+            else:
+                w_fwd = w
+                w_rev = w * 0.35
+            edges[src][dst] += w_fwd
+            edges[dst][src] += w_rev
+
+        # Normalize personalization vector
+        total_p = sum(max(0.0, personalization.get(n, 0.0)) for n in nodes)
+        if total_p <= 0:
+            p = {n: 1.0 / len(nodes) for n in nodes}
+        else:
+            p = {n: max(0.0, personalization.get(n, 0.0)) / total_p for n in nodes}
+
+        ranks = dict(p)
+        for _ in range(iterations):
+            nxt = {n: (1.0 - damping) * p[n] for n in nodes}
+            dangling = 0.0
+            for src in nodes:
+                out = edges[src]
+                out_sum = sum(out.values())
+                if out_sum <= 0:
+                    dangling += ranks[src]
+                else:
+                    share = damping * ranks[src] / out_sum
+                    for dst, w in out.items():
+                        nxt[dst] += share * w
+            if dangling > 0:
+                for n in nodes:
+                    nxt[n] += damping * dangling * p[n]
+            ranks = nxt
+        return ranks
+
+    def ego_subgraph(self, seeds: Sequence[str], hops: int = 2, max_files: int = 8) -> list[str]:
+        """RepoGraph k-hop dependency & caller ego-graph around seed files."""
+        files = self.refresh()
+        if not files or not seeds:
+            return []
+        defined_in: dict[str, set[str]] = defaultdict(set)
+        stem_to_files: dict[str, set[str]] = defaultdict(set)
+        for rel, idx in files.items():
+            p_obj = Path(rel)
+            stem = p_obj.stem
+            stem_to_files[stem].add(rel)
+            stem_to_files[rel.rsplit(".", 1)[0].replace("/", ".")].add(rel)
+            if stem in ("__init__", "index", "mod") and p_obj.parent.name:
+                stem_to_files[p_obj.parent.name].add(rel)
+                stem_to_files[p_obj.parent.as_posix().replace("/", ".")].add(rel)
+            for s in idx.symbols:
+                defined_in[re.split(r"::|\.|:", s.name)[-1]].add(rel)
+        neighbors: dict[str, set[str]] = defaultdict(set)
+        in_deg: Counter = Counter()
+        for src, idx in files.items():
+            targets: set[str] = set()
+            for imp in idx.imports:
+                targets |= stem_to_files.get(imp, set())
+            for tok in idx.refs:
+                targets |= defined_in.get(tok, set())
+            targets.discard(src)
+            for dst in targets:
+                neighbors[src].add(dst)
+                neighbors[dst].add(src)
+                in_deg[dst] += 1
+        hub_cutoff = max(4, int(len(files) * 0.4))
+        ordered: list[str] = []
+        visited: set[str] = set()
+        frontier = [s for s in seeds if s in files]
+        for s in frontier:
+            if s not in visited:
+                visited.add(s)
+                ordered.append(s)
+        for _ in range(max(1, hops)):
+            nxt: list[str] = []
+            for cur in frontier:
+                # Prefer specific domain neighbors over universal hubs (e.g. logger)
+                cands = sorted(neighbors.get(cur, ()), key=lambda f: (in_deg[f] >= hub_cutoff, in_deg[f], f))
+                for nb in cands:
+                    if nb not in visited:
+                        visited.add(nb)
+                        ordered.append(nb)
+                        nxt.append(nb)
+                        if len(ordered) >= max_files:
+                            return ordered
+            frontier = nxt
+            if not frontier:
+                break
+        return ordered[:max_files]
+
+    def rank(self, query: str = "", limit: int | None = None,
+             focus_files: Sequence[str] = ()) -> list[RankedFile]:
+        files = self.refresh()
+        if not files:
+            return []
+        q_tokens = _subtokens(query)
         q_paths = {p.replace("\\", "/") for p in re.findall(r"[\w./\\-]+\.\w{1,4}", query)}
-        ranked: list[RankedFile] = []
+        focus_set = {f.replace("\\", "/").lstrip("./") for f in focus_files}
+
+        # Build personalization seeds from focus_files, query paths, and BM25-style subtoken symbol/path matches.
+        pers: dict[str, float] = {}
+        seeded = False
         for rel, idx in files.items():
             stem = Path(rel).stem.lower()
-            score = sum(sym_weight.get((rel, re.split(r"::|\.|:", s.name)[-1]), 0.0) for s in idx.symbols)
-            importers = sum(1 for other, o in files.items() if other != rel and (stem in o.imports or rel in o.imports))
-            score += 1.5 * importers
-            boost = 0.0
-            if rel in q_paths or any(rel.endswith(p) for p in q_paths):
-                boost += 50
+            w = 0.0
+            if rel in focus_set or any(rel == f or rel.endswith("/" + f) for f in focus_set):
+                w += 12.0
+            if rel in q_paths or any(rel == p or rel.endswith("/" + p) for p in q_paths):
+                w += 10.0
+            path_toks = _subtokens(rel)
+            stem_hits = len(path_toks & q_tokens)
             if stem in q_tokens:
-                boost += 15
+                w += 5.0
+            elif stem_hits:
+                w += 3.5 * stem_hits
+            sym_w = 0.0
             for s in idx.symbols:
                 short = re.split(r"::|\.|:", s.name)[-1].lower()
                 if short in q_tokens:
-                    boost += 10
+                    sym_w += 4.0
+                else:
+                    sym_hits = len(_subtokens(short) & q_tokens)
+                    if sym_hits:
+                        sym_w += 2.0 * sym_hits
+            if sym_w > 0:
+                w += sym_w / (1.0 + 0.05 * len(idx.symbols))
+            if w > 0:
+                seeded = True
+            pers[rel] = w
+
+        if seeded:
+            pr = self.pagerank_scores(files, pers, damping=0.60, iterations=20, idf_dampen_hubs=True)
+        else:
+            pr = self.pagerank_scores(files, {rel: 1.0 for rel in files}, damping=0.85, iterations=20)
+        max_pr = max(pr.values()) or 1.0
+
+        ranked: list[RankedFile] = []
+        for rel, idx in files.items():
+            stem = Path(rel).stem.lower()
+            # Personalized PageRank carries the graph-propagated structural & seed relevance (0..100).
+            score = 100.0 * (pr.get(rel, 0.0) / max_pr)
+            if not seeded:
+                # Without a query, preserve structural centrality via importer count.
+                importers = sum(1 for other, o in files.items() if other != rel and (stem in o.imports or rel in o.imports))
+                score += 1.5 * importers
             if _is_test_path(rel):
                 score *= 0.5  # tests explain usage but rarely carry the architecture
-            ranked.append(RankedFile(rel, round(score + boost, 3), idx.symbols))
+            ranked.append(RankedFile(rel, round(score, 3), idx.symbols))
         ranked.sort(key=lambda r: (-r.score, r.file))
         return ranked[:limit] if limit else ranked
 
-    def build_ranked_context(self, query: str = "", token_budget: int = 1024) -> str:
+    def build_ranked_context(self, query: str = "", token_budget: int = 1024,
+                             focus_files: Sequence[str] = ()) -> str:
         """Signature outlines of the highest-ranked files that fit ``token_budget``."""
         budget = int(token_budget * CHARS_PER_TOKEN)
+        q_tokens = _subtokens(query)
         parts: list[str] = []
         used = 0
-        for rf in self.rank(query):
+        for rf in self.rank(query, focus_files=focus_files):
             if not rf.symbols and rf.score <= 0:
                 continue
-            body = "\n".join(f"  {s.line:>4}: {s.signature or s.name}" for s in rf.symbols[:25])
-            more = f"\n  ... {len(rf.symbols) - 25} more" if len(rf.symbols) > 25 else ""
+            syms = list(rf.symbols)
+            if len(syms) > 25 and q_tokens:
+                matched = [s for s in syms if _subtokens(s.name) & q_tokens]
+                rest = [s for s in syms if s not in matched]
+                shown = sorted((matched + rest)[:25], key=lambda s: s.line)
+            else:
+                shown = syms[:25]
+            body = "\n".join(f"  {s.line:>4}: {s.signature or s.name}" for s in shown)
+            more = f"\n  ... {len(syms) - len(shown)} more" if len(syms) > len(shown) else ""
             block = f"{rf.file}  (rank {rf.score:g})\n{body}{more}" if body else f"{rf.file}  (rank {rf.score:g})"
             if used + len(block) + 1 > budget:
                 if not parts:  # always show at least a trimmed top file

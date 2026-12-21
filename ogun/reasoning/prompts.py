@@ -78,7 +78,7 @@ Reply with one JSON object only:
 
 # Fixed headers that open each user message (dynamic content always follows them).
 INTERPRET_HEADER = "Interpret this request into the JSON specification."
-PLAN_HEADER = "Plan this change. Use only the files, impacts and extensions listed below."
+PLAN_HEADER = "Plan this change. Use the files, impacts and extensions listed below (you may also add new workspace files when needed)."
 CRITIC_HEADER = "Review this diff against the request and plan."
 EVOLVE_HEADER = "Propose one improvement backed by this evidence."
 

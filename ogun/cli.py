@@ -24,9 +24,8 @@ from ogun.core.config import OLLAMA_SERVER_ENV, OgunConfig
 from ogun.core.llm_client import LLMClient, LLMError, start_hint
 from ogun.core.workspace import Workspace
 
-# Domain registry. A future ``ogun.chat`` package registers itself here as "chat"
-# (and gets its own tab in ogun.ui). Nothing else needs to change.
-MODES = ("coding",)
+# Domain registry: coding and chat are independent siblings sharing only ogun.core.
+MODES = ("coding", "chat")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -35,14 +34,23 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--repo", default=".", help="project root to work in (default: current folder)")
     ap.add_argument("--model", help="exact model tag, overrides hardware tiering")
     ap.add_argument("--files", nargs="*", default=[], help="files to include as context")
+    ap.add_argument("--image", dest="images", action="append", default=[],
+                    help="UI mockup or error screenshot path (analyzed via local vision model)")
     ap.add_argument("--test", dest="test_cmd", help='verification command, e.g. "python -m pytest -q"')
-    ap.add_argument("--attempts", type=int, default=3)
+    ap.add_argument("--attempts", type=int, default=5)
     ap.add_argument("--keep-failed", action="store_true", help="do not roll back when verification fails")
     ap.add_argument("--scope", choices=("auto", "single", "milestones"), default="auto",
                     help="auto: decide per task; single: one quick edit; milestones: build in stages")
     ap.add_argument("--candidates", type=int, help="Best-of-N candidates per attempt (default: by hardware tier)")
     ap.add_argument("--no-extensions", action="store_true", help="do not offer skills, plugins or MCP tools")
     ap.add_argument("--mode", choices=MODES, default="coding")
+    ap.add_argument("--style", default="balanced",
+                    help="chat style for --mode chat (balanced, concise, deep, creative, teacher)")
+    ap.add_argument("--effort", choices=("auto", "quick", "standard", "deep"), default="auto",
+                    help="chat reasoning effort for --mode chat")
+    ap.add_argument("--session", help="resume a saved chat session ID (--mode chat)")
+    ap.add_argument("--show-thinking", action="store_true", help="display internal <think> traces (--mode chat)")
+    ap.add_argument("--critic-model", help="independent cross-model critic tag (--mode chat)")
     ap.add_argument("--profile", action="store_true", help="print the hardware profile and exit")
     ap.add_argument("--train-dry-run", action="store_true", help="print the training plan and exit")
     ap.add_argument("--gui", action="store_true", help="open the desktop app")
@@ -225,16 +233,19 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     from ogun.coding.loop import CodingLoop, LoopConfig
     from ogun.reasoning.evaluator import default_n
 
-    client = LLMClient(cfg, hardware.probe(), model=args.model)
+    client = LLMClient(cfg, hardware.probe(), model=args.model or cfg.architect_model)
     prof = client.fit_context()
+    worker = LLMClient(cfg, prof, model=cfg.worker_model) if cfg.worker_model else None
     ws = Workspace(args.repo)
     loop = CodingLoop(
         client, ws,
         LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd, requirement_check=client.reasons(),
+                   adversarial_check=client.reasons(), second_look=client.reasons(), closing_message=True,
                    rollback_on_failure=not args.keep_failed, num_ctx=prof.num_ctx,
                    candidates=args.candidates or default_n(prof), mode=args.scope),
         on_event=print_event,
         extensions=None if args.no_extensions else ExtensionBridge.from_root(OGUN_ROOT, ws),
+        worker_llm=worker,
     )
     print(f"[ogun] tier {prof.tier} | model {client.model} | ctx {prof.num_ctx} | threads {prof.num_thread} "
           f"| candidates {loop.cfg.candidates}", file=sys.stderr)
@@ -242,6 +253,13 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         print(f"[ogun] {client.ctx_note}", file=sys.stderr)
 
     def once(task: str) -> int:
+        if getattr(args, "images", None):
+            try:
+                spec_text = client.describe_images(args.images, task)
+                if spec_text:
+                    task = f"{task}\n\n## Visual specification (extracted from image)\n{spec_text}"
+            except (LLMError, OSError) as exc:
+                print(f"[ogun] image analysis skipped: {exc}", file=sys.stderr)
         try:
             out = loop.run(task, args.files)
         except LLMError as exc:
@@ -254,6 +272,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         for need in loop.report.tool_requests:
             print(f"[ogun] the model asked for a tool Ogun lacks: {need.name} ({need.purpose})\n"
                   f"       build it with:  python -m ogun.cli --build-tool \"{need.purpose}\"", file=sys.stderr)
+        if out.summary:
+            print(out.summary)
         for note in out.notes:
             print(f"[ogun] note: {note}", file=sys.stderr)
         status = "verified" if out.success else "FAILED"
@@ -304,6 +324,10 @@ def main(argv: list[str] | None = None) -> int:
     if args.model:
         cfg.model_override = args.model
     if args.gui:
+        if args.mode == "chat":
+            from ogun.ui.chat_app import main as chat_gui_main
+
+            return chat_gui_main()
         from ogun.ui.app import main as gui_main
 
         return gui_main()
@@ -328,11 +352,31 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[ogun] could not fetch grammars: {exc}", file=sys.stderr)
             return 1
     if args.train_dry_run:
+        if args.mode == "chat":
+            from ogun.chat.training.train_and_export import main as chat_train_main
+
+            return chat_train_main(["--dry-run"])
         from ogun.coding.training.train_and_export import main as train_main
 
         return train_main(["--dry-run"])
     if args.mode == "coding":
         return _run_coding(args, cfg)
+    if args.mode == "chat":
+        from ogun.chat.repl import run_chat_cli
+
+        return run_chat_cli(
+            prompt=args.task,
+            config=cfg,
+            model=args.model,
+            critic_model=args.critic_model,
+            style=args.style,
+            effort=args.effort,
+            session_id=args.session,
+            images=args.images,
+            show_thinking=args.show_thinking,
+            no_tools=args.no_extensions,
+            candidates=args.candidates or 1,
+        )
     return 1
 
 

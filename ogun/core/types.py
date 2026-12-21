@@ -12,9 +12,13 @@ Role = Literal["system", "user", "assistant", "tool"]
 class Message:
     role: Role
     content: str
+    images: tuple[str, ...] = ()  # optional base64-encoded images for multimodal models
 
-    def to_dict(self) -> dict[str, str]:
-        return {"role": self.role, "content": self.content}
+    def to_dict(self) -> dict[str, object]:
+        d: dict[str, object] = {"role": self.role, "content": self.content}
+        if self.images:
+            d["images"] = list(self.images)
+        return d
 
 
 @dataclass(frozen=True)
@@ -72,4 +76,5 @@ class CodingOutcome:
     history: list[str] = field(default_factory=list)
     cancelled: bool = False
     streamed: bool = False  # final_response was already shown token by token
+    summary: str = ""  # closing message in plain words: what changed, assumptions, how it was checked
     notes: list[str] = field(default_factory=list)  # caveats the user must see (e.g. no behavior tests)

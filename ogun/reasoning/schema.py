@@ -10,17 +10,14 @@ from typing import Any, Literal
 Complexity = Literal["single_step", "multi_milestone"]
 Severity = Literal["blocker", "warning"]
 
-_FENCE = re.compile(r"```(?:json)?\s*\n(.*?)```", re.DOTALL)
+_FENCE = re.compile(r"```(?:json)?[ \t]*\n?(.*?)```", re.DOTALL | re.IGNORECASE)
 
 
 def extract_json(text: str) -> dict[str, Any] | None:
-    """First JSON object in a model reply: fenced block, whole text, or the outermost {...}."""
+    """First JSON object in a model reply: fenced block, whole text, or scanned ``{...}``."""
     if not text:
         return None
     candidates = [m.group(1) for m in _FENCE.finditer(text)] + [text]
-    start, end = text.find("{"), text.rfind("}")
-    if 0 <= start < end:
-        candidates.append(text[start:end + 1])
     for cand in candidates:
         try:
             value = json.loads(cand.strip())
@@ -28,15 +25,39 @@ def extract_json(text: str) -> dict[str, Any] | None:
             continue
         if isinstance(value, dict):
             return value
+    # Scan from every '{' using raw_decode so prose mentioning '{x}' before the JSON does not break parsing.
+    decoder = json.JSONDecoder()
+    pos = 0
+    while True:
+        idx = text.find("{", pos)
+        if idx == -1:
+            break
+        try:
+            value, _ = decoder.raw_decode(text, idx)
+        except (ValueError, TypeError):
+            pos = idx + 1
+            continue
+        if isinstance(value, dict):
+            return value
+        pos = idx + 1
     return None
 
 
 def _strs(value: Any) -> list[str]:
-    if value is None:
+    if value is None or isinstance(value, dict):
         return []
     if isinstance(value, str):
         return [value.strip()] if value.strip() else []
     return [str(v).strip() for v in value if str(v).strip()]
+
+
+def _parse_int_id(raw: Any, default: int) -> int:
+    if isinstance(raw, bool) or raw is None:
+        return default
+    if isinstance(raw, int):
+        return raw
+    m = re.search(r"\d+", str(raw))
+    return int(m.group(0)) if m else default
 
 
 @dataclass
@@ -48,7 +69,9 @@ class Subsystem:
     @classmethod
     def from_dict(cls, d: Any) -> Subsystem:
         if isinstance(d, str):
-            return cls(d, "")
+            return cls(d.strip(), "")
+        if not isinstance(d, dict):
+            return cls("", "")
         return cls(str(d.get("name", "")).strip(), str(d.get("purpose", "")).strip(), _strs(d.get("depends_on")))
 
 
@@ -64,13 +87,20 @@ class Milestone:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any], default_id: int) -> Milestone:
+        raw_deps = d.get("depends_on")
+        if raw_deps is None:
+            dep_items: list[Any] = []
+        elif isinstance(raw_deps, (list, tuple, set)):
+            dep_items = list(raw_deps)
+        else:
+            dep_items = [raw_deps]
         deps = []
-        for x in d.get("depends_on") or []:
-            try:
-                deps.append(int(x))
-            except (TypeError, ValueError):
-                continue
-        return cls(int(d.get("id", default_id) or default_id), str(d.get("title", "")).strip(),
+        for x in dep_items:
+            val = _parse_int_id(x, -1)
+            if val >= 0:
+                deps.append(val)
+        mid = _parse_int_id(d.get("id"), default_id)
+        return cls(mid or default_id, str(d.get("title", "")).strip(),
                    str(d.get("goal", "")).strip(), _strs(d.get("deliverables")), _strs(d.get("files_hint")),
                    _strs(d.get("acceptance")), deps)
 
@@ -113,7 +143,11 @@ class ResearchBrief:
     notes: list[str] = field(default_factory=list)
 
     def choice_for(self, subsystem: str) -> LibraryChoice | None:
-        return next((c for c in self.choices if c.subsystem == subsystem), None)
+        exact = next((c for c in self.choices if c.subsystem == subsystem), None)
+        if exact is not None:
+            return exact
+        norm = subsystem.strip().lower().replace("-", "_")
+        return next((c for c in self.choices if c.subsystem.strip().lower().replace("-", "_") == norm), None)
 
     def summary(self) -> str:
         def hint(c: LibraryChoice) -> str:

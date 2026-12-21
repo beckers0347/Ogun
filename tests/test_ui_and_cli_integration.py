@@ -328,8 +328,8 @@ def make_app(ctl):
     app = OgunApp.__new__(OgunApp)
     app.ctl = ctl
     app.transcript, app.inspector, app.roadmap_text = FakeText(), FakeText(), FakeText()
-    app.badge, app.status, app.model = FakeVar(), FakeVar(), FakeVar()
-    app.model_box, app.run_btn, app.stop_btn, app.upgrade_btn = FakeWidget(), FakeWidget(), FakeWidget(), FakeWidget()
+    app.badge, app.status = FakeVar(), FakeVar()
+    app.run_btn, app.stop_btn, app.upgrade_btn = FakeWidget(), FakeWidget(), FakeWidget()
     app.ext_tree = FakeTree()
     app._streamed, app._started = False, time.monotonic()
     app.upgrade_dialog = None

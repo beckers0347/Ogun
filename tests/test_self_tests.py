@@ -434,6 +434,6 @@ def test_server_error_is_retried_then_reported_with_its_reason(monkeypatch):
     client.config = type("C", (), {"backend": "ollama", "request_timeout_s": 5})()
     with pytest.raises(llm_client.LLMError) as err:
         client._post("http://x", {}, stream=False)
-    assert len(calls) == 2 and "more system memory" in str(err.value)
+    assert len(calls) == llm_client.SERVER_ERROR_RETRIES + 1 and "more system memory" in str(err.value)
     assert llm_client.start_hint(err.value) == ""
     assert "ollama serve" in llm_client.start_hint(llm_client.LLMError("Cannot reach local model server"))

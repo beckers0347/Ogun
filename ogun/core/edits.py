@@ -14,8 +14,14 @@ from .types import PatchResult
 from .workspace import Workspace, WorkspaceError
 
 _BLOCK = re.compile(
-    r"^(?P<path>[^\n]*?)\s*\n(?:```[^\n]*\n)?<{7} SEARCH[ \t]*\n(?P<search>.*?)^={7}[ \t]*\n"
-    r"(?P<replace>.*?)^>{7} REPLACE[ \t]*$",
+    r"^(?P<path>[^\n]*?)\s*\n(?:```[^\n]*\n)?[ \t]*<{5,9} SEARCH[ \t]*\n(?P<search>.*?)^[ \t]*={5,9}[ \t]*\n"
+    r"(?P<replace>.*?)^[ \t]*>{5,9} REPLACE[ \t]*(?:```)?[ \t]*$",
+    re.DOTALL | re.MULTILINE,
+)
+
+_FENCED_FILE = re.compile(
+    r"^(?:#{1,6}\s+)?(?:\*\*)?`?(?P<path>[\w./\\-]+\.[A-Za-z0-9]{1,8})`?(?:\*\*)?:?[ \t]*\n"
+    r"```[^\n]*\n(?P<body>.*?)^```[ \t]*$",
     re.DOTALL | re.MULTILINE,
 )
 
@@ -37,6 +43,15 @@ def parse_blocks(text: str) -> list[EditBlock]:
         if not path and blocks:  # a second hunk written without repeating the file name
             path = blocks[-1].path
         blocks.append(EditBlock(path, m.group("search"), m.group("replace")))
+    if blocks:
+        return blocks
+    # Fallback when a model writes a whole new file in a named fenced code block instead of SEARCH/REPLACE.
+    # Safe: Patcher refuses empty SEARCH on existing files unless they were created earlier in this stage.
+    for m in _FENCED_FILE.finditer(text):
+        path = _unexample(m.group("path").strip().strip("`*").strip())
+        body = m.group("body")
+        if path and body.strip():
+            blocks.append(EditBlock(path, "", body))
     return blocks
 
 
@@ -59,6 +74,12 @@ def _unexample(path: str) -> str:
         if rest and rest != EXAMPLE_FILE:
             return rest
     return path
+
+
+def _is_sentence(path: str) -> bool:
+    """True when the line above a block is the model talking ("So I need to handle empty ids.") and not a file name."""
+    line = path.strip()
+    return len(line.split()) >= 4 and not re.search(r"\.[A-Za-z0-9]{1,8}$", line)
 
 
 def clean_section(text: str) -> str:
@@ -92,17 +113,33 @@ def _diagnose(path: str, content: str, search: str) -> str:
             f"{best_at + 1}-{best_at + n}:\n{excerpt}")
 
 
+def _is_placeholder_search(lines: list[str]) -> bool:
+    """True when SEARCH for a brand-new file holds only comment/stub lines like '# cron_eval.py' or '...'."""
+    return bool(lines) and all(
+        ln.startswith(("#", "//", "--", "/*")) or ln in ("...", "pass", '""', "''")
+        for ln in lines
+    )
+
+
 def _looks_like_whole_file(search: str, replace: str) -> bool:
     """A block for a missing file that is really a file write: REPLACE is a substantial body
-    and SEARCH is a draft of it (often the same text). A short edit aimed at a missing path is
-    more likely a mistyped path, so it stays an error."""
+    and SEARCH is either a draft of it, a comment/placeholder marker, or REPLACE is a full
+    multi-line module/script (>= 12 non-empty lines with definitions). A short edit aimed at a
+    missing path is more likely a mistyped path, so it stays an error."""
     body = [ln for ln in replace.splitlines() if ln.strip()]
     if len(body) < 3:
         return False
     want = [ln.strip() for ln in search.splitlines() if ln.strip()]
-    if not want:
+    if not want or _is_placeholder_search(want):
         return True
     have = [ln.strip() for ln in body]
+    # A full new module (>=12 lines with top-level def/class/function) for a non-existent file
+    # with no same-named twin elsewhere in the repo is clearly intended to create the file.
+    if len(body) >= 12 and any(
+        ln.startswith(("def ", "async def ", "class ", "function ", "export ", "pub fn ", "fn "))
+        for ln in have
+    ):
+        return True
     # How much of SEARCH reappears in REPLACE: an excerpt of the new file counts, even a short
     # one, as long as REPLACE grows it into a whole file.
     kept = sum(m.size for m in difflib.SequenceMatcher(None, want, have, autojunk=False).get_matching_blocks())
@@ -202,6 +239,22 @@ class Patcher:
             return None
         return None
 
+    def _file_containing(self, search: str) -> str:
+        """The one file that has this SEARCH text, for a block that came without a file name; '' if not exactly one."""
+        wanted = clean_section(search)
+        if len(wanted.strip()) < 20:
+            return ""
+        found: list[str] = []
+        try:
+            for seen, path in enumerate(self.ws.iter_files()):
+                if seen > 2_000 or len(found) > 1:
+                    return ""
+                if path.stat().st_size < 1_000_000 and wanted in path.read_text(encoding="utf-8", errors="ignore"):
+                    found.append(self.ws.rel(path))
+        except (OSError, WorkspaceError):
+            return ""
+        return found[0] if len(found) == 1 else ""
+
     def apply_text(self, text: str, rewritable: frozenset[str] | set[str] = frozenset()) -> PatchResult:
         """``rewritable``: files created earlier in the same task. An empty SEARCH may replace
         such a file whole, as models do when they resend a program they just wrote."""
@@ -219,6 +272,8 @@ class Patcher:
         pending: dict[str, str] = {}
         originals: dict[str, str | None] = {}
         for b in blocks:
+            if not b.path.strip() or _is_sentence(b.path):
+                b = EditBlock(self._file_containing(b.search), b.search, b.replace)
             if not b.path.strip() or self._is_dir(b.path):
                 return {}, {}, ("An edit block has no file name (or names a folder). Put the file's path on the "
                                 "line right above every <<<<<<< SEARCH.")

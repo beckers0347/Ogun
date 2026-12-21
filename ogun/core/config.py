@@ -28,9 +28,14 @@ class OgunConfig:
     openai_url: str = "http://127.0.0.1:8080/v1"
     openai_api_key: str = "local"
     model_override: str | None = None
+    architect_model: str | None = None   # optional heavy reasoning model for planning/critique
+    worker_model: str | None = None      # optional fast coder model for Best-of-N / quick repairs
+    vision_model: str | None = None      # optional multimodal model for UI screenshots / mockups
+    omni_model: str | None = None        # optional Qwen3-Omni / Qwen2.5-Omni model name
+    omni_url: str | None = None          # optional OpenAI-compatible Omni server URL (e.g. vllm-omni :8091/v1)
     num_ctx_override: int | None = None
-    request_timeout_s: float = 600.0
-    keep_alive: str = "30m"
+    request_timeout_s: float = 3600.0
+    keep_alive: str = "60m"
     seed: int = 7
     extra_options: dict[str, object] = field(default_factory=dict)
 
@@ -43,9 +48,14 @@ class OgunConfig:
             openai_url=_env("OGUN_OPENAI_URL", "http://127.0.0.1:8080/v1"),
             openai_api_key=_env("OGUN_OPENAI_API_KEY", "local"),
             model_override=os.environ.get("OGUN_MODEL") or None,
+            architect_model=os.environ.get("OGUN_ARCHITECT_MODEL") or None,
+            worker_model=os.environ.get("OGUN_WORKER_MODEL") or None,
+            vision_model=os.environ.get("OGUN_VISION_MODEL") or None,
+            omni_model=os.environ.get("OGUN_OMNI_MODEL") or None,
+            omni_url=os.environ.get("OGUN_OMNI_URL") or None,
             num_ctx_override=int(ctx) if ctx else None,
-            request_timeout_s=float(_env("OGUN_TIMEOUT", "600")),
-            keep_alive=_env("OGUN_KEEP_ALIVE", "30m"),
+            request_timeout_s=float(_env("OGUN_TIMEOUT", "3600")),
+            keep_alive=_env("OGUN_KEEP_ALIVE", "60m"),
         )
 
     def ollama_options(self, num_ctx: int, num_thread: int, temperature: float,
@@ -59,6 +69,7 @@ class OgunConfig:
             "temperature": temperature,
             "top_p": 0.9,
             "repeat_penalty": 1.05,
+            "presence_penalty": 0.0,
             "seed": self.seed if seed is None else seed,
         }
         opts.update(self.extra_options)

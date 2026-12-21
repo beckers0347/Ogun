@@ -9,8 +9,10 @@ a request never comes back empty.
 
 from __future__ import annotations
 
+import inspect
 import re
 from collections.abc import Sequence
+from dataclasses import dataclass, field
 
 from ogun.core.llm_client import ChatModel
 from ogun.core.types import Message
@@ -18,27 +20,46 @@ from ogun.core.types import Message
 from . import prompts
 from .schema import Milestone, ProjectSpecification, Subsystem, extract_json
 
-PLACEHOLDER = re.compile(r"\b(todo|fixme|tbd|placeholder|stub|mock(ed)?|dummy|fake)\b|not\s+implemented", re.I)
+PLACEHOLDER = re.compile(
+    r"(?:^|\s)#?\s*(?:TODO|FIXME|TBD)\b(?:\s*[:(\-])"
+    r"|\b(?:fixme|tbd)\b"
+    r"|\b(?:placeholder|stub(?:bed)?|dummy|fake)\s+(?:code|func\w*|impl\w*|data|module|loader|service|value|response)\b"
+    r"|\bmock(?:ed)?\s+(?:data|impl\w*|loader|service|response)\b"
+    r"|not\s+implemented",
+    re.I,
+)
 _BIG_SIGNALS = re.compile(
     r"\b(build|create|make|write|develop)\b.{0,40}\b(program|app|application|tool|system|platform|engine|"
     r"editor|game|suite|pipeline|framework|service)\b", re.I)
 _SPLIT = re.compile(r"\s*(?:,|;|\band then\b|\bplus\b|\bas well as\b|\band\b)\s*", re.I)
 _LEAD = re.compile(r"^(?:build|create|make|write|develop|give)\s+(?:me\s+)?(?:a|an)\s+\w+(?:\s+\w+)?\s+"
                    r"(?:that|which|to)\s+(?:can\s+)?", re.I)
-_TAIL = re.compile(r"\s+(?:for|in|with|using)\s+.+$", re.I)
+# Strip only short trailing qualifiers (e.g. "for games", "in Python"), never comma-separated capabilities.
+_TAIL = re.compile(r"\s+(?:for|in|with|using)\s+[^,;\n]{1,32}$", re.I)
 
 
 _QUESTION = re.compile(
     r"^\s*(?:what|why|how|when|where|which|who|whose|is|are|was|were|does|do|did|can|could|should|would|"
     r"will|explain|describe|tell me|summari[sz]e|compare|walk me through|help me understand|what's|whats)\b",
     re.I)
-_ASK_TO_DO = re.compile(r"^\s*(?:can|could|would|will)\s+you\b|^\s*(?:please\s+)?(?:can|could)\s+u\b", re.I)
+_CONCEPTUAL_Q = re.compile(
+    r"^\s*(?:what(?:'s|\s+is|\s+are)\s+the\s+difference\s+between|explain\s+(?:the\s+difference|how|why)|"
+    r"how\s+(?:does|do|did)\b|compare\s+\w+\s+(?:and|vs\.?)\s+\w+)",
+    re.I,
+)
+_ASK_TO_DO = re.compile(r"^\s*(?:can|could|would|will)\s+(?:you|we)\b|^\s*(?:please\s+)?(?:can|could)\s+u\b", re.I)
 _EDIT_VERB = re.compile(
     r"\b(?:add|create|write|make|build|implement|fix|change|edit|update|refactor|rename|remove|delete|"
-    r"replace|generate|convert|port|migrate|rewrite|modify|insert|patch|set\s+up|scaffold)\b", re.I)
+    r"replace|generate|convert|port|migrate|rewrite|modify|insert|patch|set\s+up|scaffold|"
+    r"debug|optimi[sz]e|extract|split|inline|simplify|consolidate|support|handle|ensure|resolve|"
+    r"prevent|validate|clean\s+up|wire|expose|extend|enable|disable)\b", re.I)
 _IMPERATIVE = re.compile(r"^\s*(?:please\s+|then\s+|and\s+|now\s+)*" + _EDIT_VERB.pattern, re.I)
 _JOINED_EDIT = re.compile(r"\b(?:and|then|,)\s*(?:please\s+|also\s+)?" + _EDIT_VERB.pattern, re.I)
 _SENTENCES = re.compile(r"(?<=[.?!])\s+|\n+")
+# "can you look at the report script, numbers seem off": a complaint about their code, not a question.
+_COMPLAINT = re.compile(
+    r"\b(?:(?:seems?|looks?|is|are|feels?|goes|went|comes?\s+out)\s+(?:\w+\s+)?(?:off|wrong|broken|buggy|messed\s+up)|"
+    r"(?:doesn'?t|does\s+not|don'?t|isn'?t|not|won'?t)\s+work(?:ing)?|(?:keeps?|is)\s+(?:crash|fail|break|freez)\w*)\b", re.I)
 
 
 def wants_answer(request: str) -> bool:
@@ -52,10 +73,16 @@ def wants_answer(request: str) -> bool:
     if not text:
         return False
     sentences = [s for s in _SENTENCES.split(text) if s.strip()]
-    if any(_IMPERATIVE.match(s) for s in sentences) or _JOINED_EDIT.search(text):
+    if any(_IMPERATIVE.match(s) for s in sentences):
+        return False
+    if _CONCEPTUAL_Q.match(text):
+        # Pure conceptual question ("What is the difference between delete and remove?") stays an answer
+        # unless a later sentence explicitly gives an imperative command (checked above).
+        return True
+    if _JOINED_EDIT.search(text):
         return False  # an instruction anywhere ("... Fix it.", "explain and fix") makes it a task
     if _ASK_TO_DO.match(text):
-        return not _EDIT_VERB.search(text)  # "can you add X" is a polite edit request
+        return not (_EDIT_VERB.search(text) or _COMPLAINT.search(text))  # "can you add X" is a polite edit request
     if _QUESTION.match(text):
         return True
     return text.endswith("?")  # no instruction anywhere, so the "?" decides
@@ -67,7 +94,9 @@ def max_files_for_context(num_ctx: int) -> int:
         return 2
     if num_ctx <= 8192:
         return 3
-    return 5
+    if num_ctx <= 16384:
+        return 5
+    return 7
 
 
 def _slug(text: str) -> str:
@@ -93,6 +122,9 @@ _TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*$|[^/]*_test\.\w+$)", re.I
 SMALL_TASK_WORDS = 80
 
 
+SINGLE_FILE_SPEC_WORDS = 350
+
+
 def code_files(request: str) -> set[str]:
     """Source files a request names ("todo.py", "src/app.ts"). Data files such as todo.json
     are not code: naming one is a format choice, not another module to build."""
@@ -100,15 +132,61 @@ def code_files(request: str) -> set[str]:
 
 
 def classify(request: str) -> str:
-    # One named source file is one pass, however many features it lists ("add, list and remove").
-    if len(code_files(request)) == 1 and len(request.split()) <= SMALL_TASK_WORDS:
+    named = code_files(request)
+    words = len(request.split())
+    # One named source file (even with a detailed specification) is built in a single pass.
+    if len(named) == 1 and words <= SINGLE_FILE_SPEC_WORDS:
+        return "single_step"
+    # Focused multi-file refactor/fix naming 2-3 specific files without big-project signals is single_step.
+    if 2 <= len(named) <= 3 and words <= SMALL_TASK_WORDS and not _BIG_SIGNALS.search(request):
         return "single_step"
     caps = capabilities(request)
-    if _BIG_SIGNALS.search(request) and (len(caps) >= 2 or len(request.split()) > 25):
+    if _BIG_SIGNALS.search(request) and (len(caps) >= 2 or words > 25):
         return "multi_milestone"
-    if len(caps) >= 3 or len(request.split()) > 60:
+    if len(caps) >= 3 or words > 60:
         return "multi_milestone"
     return "single_step"
+
+
+SPEC_SCHEMA: dict = {
+    "type": "object",
+    "properties": {
+        "complexity": {"type": "string", "enum": ["single_step", "multi_milestone"]},
+        "goal_summary": {"type": "string"},
+        "deliverables": {"type": "array", "items": {"type": "string"}},
+        "subsystems": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string"},
+                    "purpose": {"type": "string"},
+                    "depends_on": {"type": "array", "items": {"type": "string"}},
+                },
+                "required": ["name", "purpose"],
+            },
+        },
+        "milestones": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer"},
+                    "title": {"type": "string"},
+                    "goal": {"type": "string"},
+                    "deliverables": {"type": "array", "items": {"type": "string"}},
+                    "files_hint": {"type": "array", "items": {"type": "string"}},
+                    "acceptance": {"type": "array", "items": {"type": "string"}},
+                    "depends_on": {"type": "array", "items": {"type": "integer"}},
+                },
+                "required": ["title", "goal"],
+            },
+        },
+        "integration_criteria": {"type": "array", "items": {"type": "string"}},
+        "assumptions": {"type": "array", "items": {"type": "string"}},
+    },
+    "required": ["complexity", "goal_summary", "milestones"],
+}
 
 
 class GoalInterpreter:
@@ -131,10 +209,17 @@ class GoalInterpreter:
     def _ask_model(self, request: str, repo_summary: str) -> dict | None:
         messages = [Message("system", prompts.INTERPRETER_SYSTEM),
                     Message("user", prompts.interpret_message(request, self.max_files, repo_summary))]
+        params = inspect.signature(self.llm.chat).parameters
+        accepts_schema = "json_schema" in params or any(
+            p.kind is inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
         for _ in range(self.retries + 1):
-            reply = self.llm.chat(messages, temperature=self.temperature)
+            kwargs: dict = {"temperature": self.temperature}
+            if accepts_schema:
+                kwargs["json_schema"] = SPEC_SCHEMA
+            reply = self.llm.chat(messages, **kwargs)
             data = extract_json(reply)
-            if data and data.get("milestones") is not None:
+            if data and isinstance(data.get("milestones"), list):
                 return data
             # Fresh 2-message retry: restate the task, do not grow the conversation.
             messages = [messages[0], Message("user", messages[1].content
@@ -142,6 +227,8 @@ class GoalInterpreter:
         return None
 
     def _from_model(self, request: str, d: dict) -> ProjectSpecification | None:
+        from .schema import _strs
+
         try:
             milestones = [Milestone.from_dict(m, i) for i, m in enumerate(d.get("milestones") or [], 1)
                           if isinstance(m, dict)]
@@ -152,10 +239,11 @@ class GoalInterpreter:
         return ProjectSpecification(
             request=request, complexity=complexity,
             goal_summary=str(d.get("goal_summary") or request).strip(),
-            deliverables=[str(x) for x in d.get("deliverables") or []],
+            deliverables=_strs(d.get("deliverables")),
             subsystems=[s for s in subsystems if s.name], milestones=milestones,
-            integration_criteria=[str(x) for x in d.get("integration_criteria") or []],
-            assumptions=[str(x) for x in d.get("assumptions") or []], source="model")
+            integration_criteria=_strs(d.get("integration_criteria")),
+            constraints=_strs(d.get("constraints")),
+            assumptions=_strs(d.get("assumptions")), source="model")
 
     # ------------------------------------------------------------- heuristic
     def _heuristic(self, request: str) -> ProjectSpecification:
@@ -214,7 +302,7 @@ class GoalInterpreter:
             return spec  # the model did not say which files: keep its plan
         sources = {f.replace("\\", "/").lstrip("./").lower() for m in spec.milestones for f in m.files_hint
                    if not _TEST_FILE.search(f.replace("\\", "/"))}
-        if len(sources) > 1:
+        if len(sources) != 1:
             return spec
         files = list(dict.fromkeys(f for m in spec.milestones for f in m.files_hint))
         deliverables = list(dict.fromkeys(d for m in spec.milestones for d in m.deliverables))
@@ -234,19 +322,27 @@ class GoalInterpreter:
         spec.subsystems = order_subsystems(spec.subsystems)
 
         milestones: list[Milestone] = []
+        split_prev_link: list[bool] = []
         for m in spec.milestones or [Milestone(1, "Implement", spec.goal_summary, list(spec.deliverables))]:
             m.deliverables = [d for d in m.deliverables if not PLACEHOLDER.search(d)] or [m.goal or m.title]
             m.title = m.title or m.goal[:60] or f"Milestone {len(milestones) + 1}"
             if not m.acceptance:
                 m.acceptance = ["Deliverables work on real input", "Syntax, lint and tests pass"]
-            milestones.extend(self._split(m))
-        # Renumber 1..n and remap dependencies so they only point backwards.
+            parts = self._split(m)
+            for idx, part in enumerate(parts):
+                milestones.append(part)
+                split_prev_link.append(idx > 0)
+        # Renumber 1..n; map each original milestone ID to its LAST split part so downstream milestones
+        # wait for all parts, and chain split parts sequentially (part k depends on part k-1).
         old_to_new: dict[int, int] = {}
         for new_id, m in enumerate(milestones, 1):
-            old_to_new.setdefault(m.id, new_id)
+            old_to_new[m.id] = new_id
             m.id = new_id
-        for m in milestones:
-            m.depends_on = sorted({old_to_new.get(d, d) for d in m.depends_on if old_to_new.get(d, d) < m.id})
+        for i, m in enumerate(milestones):
+            mapped = {old_to_new[d] for d in m.depends_on if d in old_to_new and old_to_new[d] < m.id}
+            if split_prev_link[i] and i > 0:
+                mapped.add(milestones[i - 1].id)
+            m.depends_on = sorted(mapped)
         spec.milestones = milestones
         if spec.complexity == "single_step" and len(milestones) > 1:
             spec.complexity = "multi_milestone"
@@ -294,3 +390,40 @@ def order_subsystems(subsystems: Sequence[Subsystem]) -> list[Subsystem]:
     for s in ordered:
         s.depends_on = [d for d in s.depends_on if d in position and position[d] < position[s.name]]
     return ordered
+
+
+@dataclass(frozen=True)
+class ArchitectureContract:
+    """Compact global interface & invariant contract shared across every milestone."""
+
+    goal: str
+    subsystems: list[str] = field(default_factory=list)
+    interfaces: list[str] = field(default_factory=list)
+    invariants: list[str] = field(default_factory=list)
+
+    def render(self) -> str:
+        parts = [f"Goal: {self.goal}"]
+        if self.subsystems:
+            parts.append("Subsystems:\n" + "\n".join(f"- {s}" for s in self.subsystems))
+        if self.interfaces:
+            parts.append("Interfaces:\n" + "\n".join(f"- {i}" for i in self.interfaces))
+        if self.invariants:
+            parts.append("Invariants:\n" + "\n".join(f"- {inv}" for inv in self.invariants))
+        return "\n".join(parts)[:2800]
+
+
+def draft_contract(spec: ProjectSpecification) -> ArchitectureContract:
+    """Synthesize a deterministic, compact global architectural contract from a ProjectSpecification."""
+    subs = [f"{s.name}: {s.purpose}" + (f" (depends on: {', '.join(s.depends_on)})" if s.depends_on else "")
+            for s in spec.subsystems]
+    ifaces: list[str] = []
+    for m in spec.milestones:
+        if m.files_hint:
+            ifaces.append(f"{', '.join(m.files_hint[:4])} -> {m.goal[:120]}")
+    invs = list(dict.fromkeys([
+        *spec.constraints,
+        *spec.integration_criteria,
+        "Preserve public function signatures and module boundaries defined in earlier milestones.",
+        "Validate external inputs strictly and fail with explicit exceptions or exit code 1 (no silent corruption).",
+    ]))
+    return ArchitectureContract(spec.goal_summary or spec.request, subs[:12], ifaces[:12], invs[:10])
