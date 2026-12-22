@@ -123,6 +123,35 @@ DIAGNOSIS_NOTE = """You inspected the files first and found this. Handle every F
 and keep every KEEP line true.
 """
 
+CLEANUP_INSPECT_SYSTEM = """You inspect a program before someone cleans it up. The cleanup must not change what it does, so
+your job is to pin down its behaviour exactly, including the parts that look wrong. Do not write the change.
+For each function and the main program, write what a careless cleanup would break, one line each:
+KEEP: <function>: <behaviour, with a concrete input and the exact result>
+Cover: the order of results (input order is not sorted order), what is returned for an unknown option or empty input
+(None is not []), what happens to records with missing fields or odd values (a crash stays a crash), limits such as
+x=0, which duplicate wins, exact output text and format, and public names and parameters.
+Then list what can be tidied without any change in results, one line each:
+TIDY: <function>: <dead or commented-out code, unused imports, repeated blocks, unclear local names, index loops>
+Never suggest fixing, validating, sorting or skipping anything: that changes behaviour."""
+
+CLEANUP_INSPECTION_NOTE = """You inspected the files first. This is a cleanup: make every TIDY change and keep every KEEP
+line exactly true, even where the old behaviour looks like a bug.
+"""
+
+SHORT_CLEANUP_NOTE = """This request is a cleanup of code that works.
+- Remove dead and commented-out code and unused imports, merge repeated blocks into one helper or one loop, loop over
+  items instead of indexes, and give local variables clear names.
+- Behaviour stays identical for every input, including odd ones: the same results in the same order, None stays None,
+  an error stays the same error, and a record with missing fields fails the way it did. Do not add sorting,
+  validation, skipping or new error handling, even where the old behaviour looks like a bug.
+- Never rename public functions, their parameters or the module, and never reorder parameters. A short docstring per
+  function is fine; it must describe what the code does, not what it should do.
+- If you spot a real bug, leave it and mention it in the plan."""
+
+CLEANUP_REVIEW_NOTE = """## This was a cleanup
+The person asked only for tidier code. Every difference between the original and the changed version is a DEFECT,
+including results for odd input, order, None versus [] and which error is raised. There are no wanted differences."""
+
 SHORT_NEW_NOTE = """This request is short, so build the version most people would mean by it, and state that assumption
 in the plan.
 - The person may not be a programmer. Unless they name a language or a command line, or the folder already uses
@@ -375,6 +404,20 @@ def test_judge_message(task: str, programs: dict[str, str], test_source: str, fa
             f"## How it failed\n```\n{failure}\n```")
 
 
+_CLEANUP_WORDS = re.compile(
+    r"\b(?:clean(?:\s|-)?(?:it|this|that|the \w+)?\s*up|cleanup|tidy|tidier|refactor\w*|simplif\w*|readab\w*|"
+    r"messy|neater|prettier|nicer|untangle|declutter)\b", re.I)
+# Words that report a fault: then it is a fix that happens to want tidier code, and the inspection still runs.
+_FAULT_WORDS = re.compile(
+    r"\b(?:bugs?|broken|breaks?|crash\w*|errors?|wrong|off|fail\w*|slow\w*|fix\w*|incorrect|weird|doesn'?t work)\b",
+    re.I)
+
+
+def is_cleanup_request(task: str) -> bool:
+    """'clean this up' or 'tidy the report script': the code works and must keep doing exactly what it does."""
+    return bool(_CLEANUP_WORDS.search(task)) and not _FAULT_WORDS.search(task)
+
+
 def is_short_request(task: str) -> bool:
     """'it's slow, fix it' or 'make me a todo app': the words alone do not say what done looks like."""
     text = task.strip()
@@ -393,8 +436,10 @@ def diagnose_message(task: str, files: dict[str, str]) -> str:
 def second_look_message(task: str, before: dict[str, str], after: dict[str, str], observed: str = "",
                         other: str = "", planned: str = "") -> str:
     original = render_files(before) if before else "(none: these files are new)"
+    cleanup = is_cleanup_request(task) and bool(before)
     return (f"## Their words\n{task}\n\n## Original files\n{original}\n\n## Changed files\n{render_files(after)}"
-            + (f"\n\n## Planned changes, decided before editing\n{planned}" if planned else "")
+            + (f"\n\n{CLEANUP_REVIEW_NOTE}" if cleanup else "")
+            + (f"\n\n## Planned changes, decided before editing\n{planned}" if planned and not cleanup else "")
             + (f"\n\n## Observed results (both versions were run)\n{observed}" if observed else "")
             + ("\n\n## A second, independent attempt at the same request\nWhere it differs from the changed files, one "
                f"of the two may be wrong. Work out which.\n```diff\n{other}\n```" if other else ""))

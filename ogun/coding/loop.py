@@ -691,6 +691,8 @@ class CodingLoop:
                 and p.endswith((".py", ".js", ".ts", ".html"))}
         if not (self.cfg.second_look and code and prompts.is_short_request(task)):
             return []
+        if prompts.is_cleanup_request(task):
+            return self._pin_behaviour(task, code)
         self._emit(Step.PLANNING, "checking each function against what it says it does")
         with self._without_thinking():
             reply = self._ask([Message("system", prompts.DIAGNOSE_SYSTEM), Message("user", prompts.diagnose_message(
@@ -699,6 +701,19 @@ class CodingLoop:
         fixes = sum(ln.startswith("FIX:") for ln in found)
         self._emit(Step.PLANNING, f"found {fixes} thing(s) to change", 0, None, text=reply)
         return [("What the inspection found", prompts.DIAGNOSIS_NOTE + "\n".join(found))] if fixes else []
+
+    def _pin_behaviour(self, task: str, code: dict[str, str]) -> list[Section]:
+        """A cleanup has nothing to fix: list what must stay exactly as it is, and what can be tidied.
+
+        It yields no FIX lines on purpose, so the review has no planned change to excuse a difference with."""
+        self._emit(Step.PLANNING, "noting what the code does now, so the cleanup keeps it")
+        with self._without_thinking():
+            reply = self._ask([Message("system", prompts.CLEANUP_INSPECT_SYSTEM), Message("user", prompts.diagnose_message(
+                task, fit_files(code, max(self.budget.chars // 2, 2000))))], 0.1, 0)
+        found = _marked_lines(reply, "KEEP", "TIDY")[:24]
+        keeps = sum(ln.startswith("KEEP:") for ln in found)
+        self._emit(Step.PLANNING, f"found {keeps} behaviour(s) to keep", 0, None, text=reply)
+        return [("What the inspection found", prompts.CLEANUP_INSPECTION_NOTE + "\n".join(found))] if found else []
 
     def _compare_versions(self, task: str, before: dict[str, str], after: dict[str, str],
                           snapshot: dict[str, str | None], attempt: int) -> str:
@@ -781,6 +796,9 @@ class CodingLoop:
         # A finding that asks for a planned function's old result back would make the repair undo a correct fix.
         undo = [ln for ln in found if _reverts_planned(ln, stage.planned, self._observed)]
         found = [ln for ln in found if ln not in undo]
+        if prompts.is_cleanup_request(stage.task) and before:
+            # A cleanup has no wanted differences: a model that explains one away is overruled by the run itself.
+            found += [d for d in _changed_cases(self._observed) if not any(d.split(":")[1].strip() in ln for ln in found)]
         if undo:
             self._emit(Step.CRITIQUING, f"second look: ignored {len(undo)} finding(s) that would undo a planned fix",
                        attempt, None, text="\n".join(undo))
@@ -1531,8 +1549,10 @@ class CodingLoop:
         out: list[Section] = []
         if self.cfg.second_look and prompts.is_short_request(repo_query):
             existing = bool(plan and any(self._safe_exists(f) for f in plan.target_files))
-            out.append(("What a short request needs",
-                        prompts.SHORT_EDIT_NOTE if existing else prompts.SHORT_NEW_NOTE))
+            note = prompts.SHORT_NEW_NOTE
+            if existing:
+                note = prompts.SHORT_CLEANUP_NOTE if prompts.is_cleanup_request(repo_query) else prompts.SHORT_EDIT_NOTE
+            out.append(("What a short request needs", note))
         if plan is not None:
             out.append(("Plan", _render_plan(plan)))
         if skills:
@@ -1970,6 +1990,19 @@ def _numbers(text: str) -> frozenset[str]:
         found.add(str(int(value)) if value == int(value) else repr(value))
     # A date written 2023-02-14 reads as 2023, -2, -14: the signs belong to the separators.
     return frozenset(s.lstrip("-") for s in found)
+
+
+def _changed_cases(observed: str) -> list[str]:
+    """One DEFECT line per side-by-side case whose result changed (timings aside)."""
+    out = []
+    for line in observed.splitlines():
+        line = _TIMING.sub("", line.strip())
+        m = _CASE_LINE.match(line)
+        if m and m[1].strip() != m[2].strip():
+            name = line[len("CASE "):].split("|", 1)[0].strip()
+            out.append(f"DEFECT: {name}: a cleanup changed the result from {m[1].strip()[:150]} to "
+                       f"{m[2].strip()[:150]}; it should stay {m[1].strip()[:150]}")
+    return out
 
 
 def _planned_functions(planned: str) -> set[str]:
