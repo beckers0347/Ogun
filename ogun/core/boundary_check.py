@@ -28,8 +28,9 @@ ALLOWED: dict[str, frozenset[str]] = {
     "reasoning": frozenset({"core", "reasoning"}),
     "coding": frozenset({"core", "reasoning", "coding"}),
     "chat": frozenset({"core", "reasoning", "chat"}),
-    "ui": frozenset({"core", "reasoning", "coding", "chat", "ui"}),
-    "app": frozenset({"core", "reasoning", "coding", "chat", "ui", "app"}),
+    "server": frozenset({"core", "reasoning", "coding", "chat", "server"}),
+    "ui": frozenset({"core", "reasoning", "coding", "chat", "server", "ui"}),
+    "app": frozenset({"core", "reasoning", "coding", "chat", "server", "ui", "app"}),
 }
 APP_MODULES = frozenset({"cli", "__main__", "__init__"})
 

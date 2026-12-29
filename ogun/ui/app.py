@@ -10,6 +10,8 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
+import sys
 import time
 import tkinter as tk
 import traceback
@@ -18,6 +20,7 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 
 from ogun.coding.events import LoopEvent, Step
 from ogun.core.types import CodingOutcome
+from ogun.core.updater import UpdateOutcome, UpdateStatus
 from ogun.reasoning.toolsmith import ToolNeed
 
 from .controller import (
@@ -136,7 +139,13 @@ class OgunApp:
         self.repo = tk.StringVar(value=self.settings.get("repo") or os.getcwd())
         self.test_cmd = tk.StringVar(value=self.settings.get("test_command", ""))
         self.scope = tk.StringVar(value=self.settings.get("scope", "Auto"))
+        self.server_url = tk.StringVar(value=self.settings.get("server_url") or os.environ.get("OGUN_SERVER_URL", ""))
+        self.server_token = tk.StringVar(
+            value=self.settings.get("server_token") or os.environ.get("OGUN_SERVER_TOKEN", "")
+        )
+        self.update_btn_text = tk.StringVar(value="Update Ogun")
         self.upgrade_dialog: UpgradeDialog | None = None
+        self.update_dialog: SoftwareUpdateDialog | None = None
         self.badge = tk.StringVar(value="Probing hardware…")
         self.status = tk.StringVar(value="Ready")
         self._streamed = False
@@ -150,6 +159,8 @@ class OgunApp:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.ctl.load_models()
         self.ctl.load_extensions()
+        self.ctl.check_for_updates(self.server_url.get().strip() or None,
+                                   self.server_token.get().strip() or None, fetch=False)
         root.after(POLL_MS, self._poll)
 
     # ---------------------------------------------------------------- layout
@@ -172,6 +183,8 @@ class OgunApp:
         ttk.Combobox(row2, textvariable=self.scope, values=list(SCOPES), state="readonly", width=20).pack(side="left")
         self.upgrade_btn = ttk.Button(row2, text="Review Reasoning Upgrade", command=self.review_upgrade)
         self.upgrade_btn.pack(side="right")
+        self.update_btn = ttk.Button(row2, textvariable=self.update_btn_text, command=self.open_updater)
+        self.update_btn.pack(side="right", padx=(0, 8))
 
         panes = ttk.PanedWindow(self.root, orient="horizontal")
         panes.pack(fill="both", expand=True, padx=12)
@@ -324,8 +337,7 @@ class OgunApp:
             self.status.set(f"Running in {req.repo}")
             self._render_roadmap()
             self.tabs.select(0)
-            save_settings({"repo": req.repo, "test_command": self.test_cmd.get(),
-                           "scope": self.scope.get()})
+            self._save_ui_settings()
 
     def stop(self) -> None:
         self.ctl.stop()
@@ -385,6 +397,30 @@ class OgunApp:
         if self.ctl.propose_tool(need, None):
             self.upgrade_btn.configure(state="disabled")
             self.status.set(f"Writing tool '{need.name}' (nothing is installed or run until you approve)…")
+
+    def _save_ui_settings(self) -> None:
+        save_settings({
+            "repo": self.repo.get(),
+            "test_command": self.test_cmd.get(),
+            "scope": self.scope.get(),
+            "server_url": self.server_url.get().strip(),
+            "server_token": self.server_token.get().strip(),
+        })
+
+    def open_updater(self) -> None:
+        if self.update_dialog is not None:
+            try:
+                self.update_dialog.top.lift()
+                return
+            except tk.TclError:
+                self.update_dialog = None
+        self.update_dialog = SoftwareUpdateDialog(self)
+        self.update_dialog.check_now()
+
+    def relaunch_app(self) -> None:
+        self._save_ui_settings()
+        subprocess.Popen([sys.executable, "-m", "ogun.ui"])  # noqa: S603
+        self.close()
 
     def review_upgrade(self) -> None:
         if self.ctl.propose_upgrade(None):
@@ -459,6 +495,27 @@ class OgunApp:
             if self.upgrade_dialog is not None:
                 self.upgrade_dialog.close()
             self._info("Reasoning upgrade", str(msg.payload))
+        elif msg.kind == "update_status":
+            st: UpdateStatus = msg.payload
+            if st.commits_behind > 0:
+                self.update_btn_text.set(f"Update Ogun ({st.commits_behind} new)")
+                self.status.set(f"Ogun update available: {st.commits_behind} commit(s) behind {st.remote}/{st.branch}")
+            elif st.current_sha:
+                self.update_btn_text.set(f"Update Ogun ({st.current_sha})")
+            if self.update_dialog is not None:
+                self.update_dialog.show_status(st)
+        elif msg.kind == "update_result":
+            out: UpdateOutcome = msg.payload
+            if out.current_sha:
+                self.update_btn_text.set(f"Update Ogun ({out.current_sha})")
+            self.status.set(out.message)
+            if self.update_dialog is not None:
+                self.update_dialog.show_outcome(out)
+        elif msg.kind == "update_error":
+            err = str(msg.payload)
+            self.status.set(err)
+            if self.update_dialog is not None:
+                self.update_dialog.show_error(err)
 
     def _on_event(self, ev: LoopEvent) -> None:
         if ev.step in ROADMAP_STEPS:
@@ -592,6 +649,169 @@ class UpgradeDialog:
             self.app.upgrade_dialog = None
         try:
             self.top.grab_release()
+            self.top.destroy()
+        except tk.TclError:
+            pass
+
+
+class SoftwareUpdateDialog:
+    """One-click updater & rollback dialog for local Ogun or a live remote Ogun server."""
+
+    def __init__(self, app: OgunApp):
+        self.app = app
+        top = tk.Toplevel(app.root)
+        top.title("Update Ogun (Local / Live Server)")
+        top.geometry("760x500")
+        top.configure(bg=C["bg"])
+        top.transient(app.root)
+        top.protocol("WM_DELETE_WINDOW", self.close)
+        self.top = top
+
+        body = ttk.Frame(top, padding=14)
+        body.pack(fill="both", expand=True)
+
+        ttk.Label(
+            body,
+            text="Leave Server URL blank to update this local install, or point to your live 24 GB server "
+                 "(e.g. http://100.64.0.5:8765) for zero-downtime pull + verification + hot-restart.",
+            style="Muted.TLabel",
+            wraplength=720,
+            justify="left",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+
+        ttk.Label(body, text="Server URL", style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=3)
+        ttk.Entry(body, textvariable=app.server_url, width=56).grid(row=1, column=1, sticky="ew", pady=3)
+
+        ttk.Label(body, text="Auth Token", style="Muted.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=3)
+        ttk.Entry(body, textvariable=app.server_token, width=56, show="*").grid(row=2, column=1, sticky="ew", pady=3)
+
+        log_frame = ttk.Frame(body, style="Panel.TFrame")
+        log_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
+        body.rowconfigure(3, weight=1)
+        body.columnconfigure(1, weight=1)
+
+        self.log = text_widget(log_frame, state="disabled")
+        bar = ttk.Scrollbar(log_frame, orient="vertical", command=self.log.yview)
+        self.log.configure(yscrollcommand=bar.set)
+        bar.pack(side="right", fill="y")
+        self.log.pack(side="left", fill="both", expand=True)
+
+        self.summary = tk.StringVar(value="Ready to check GitHub for updates.")
+        ttk.Label(body, textvariable=self.summary, style="Muted.TLabel", wraplength=720).grid(
+            row=4, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        )
+
+        btns = ttk.Frame(body)
+        btns.grid(row=5, column=0, columnspan=2, sticky="ew")
+        self.check_btn = ttk.Button(btns, text="Check GitHub", command=self.check_now)
+        self.check_btn.pack(side="left")
+        self.apply_btn = ttk.Button(btns, text="Update & Verify", style="Accent.TButton", command=self.apply_now)
+        self.apply_btn.pack(side="left", padx=8)
+        self.rollback_btn = ttk.Button(btns, text="Rollback", command=self.rollback_now)
+        self.rollback_btn.pack(side="left")
+        self.relaunch_btn = ttk.Button(btns, text="Relaunch App", command=self.app.relaunch_app, state="disabled")
+        self.relaunch_btn.pack(side="left", padx=8)
+        self.close_btn = ttk.Button(btns, text="Close", command=self.close)
+        self.close_btn.pack(side="right")
+
+    def _set_busy(self, busy: bool) -> None:
+        state = "disabled" if busy else "normal"
+        for btn in (self.check_btn, self.apply_btn, self.rollback_btn):
+            btn.configure(state=state)
+
+    def _write_log(self, lines: list[tuple[str, str]]) -> None:
+        self.log.configure(state="normal")
+        self.log.delete("1.0", "end")
+        for text, tag in lines:
+            self.log.insert("end", text, tag)
+        self.log.configure(state="disabled")
+
+    def _target(self) -> tuple[str | None, str | None]:
+        self.app._save_ui_settings()
+        return (self.app.server_url.get().strip() or None,
+                self.app.server_token.get().strip() or None)
+
+    def check_now(self) -> None:
+        url, tok = self._target()
+        if self.app.ctl.check_for_updates(url, tok, fetch=True):
+            self._set_busy(True)
+            self.summary.set(f"Checking {'remote server ' + url if url else 'local repository'} against GitHub…")
+
+    def apply_now(self) -> None:
+        url, tok = self._target()
+        if self.app.ctl.apply_app_update(url, tok, run_smoke_checks=True):
+            self._set_busy(True)
+            self.relaunch_btn.configure(state="disabled")
+            self.summary.set(
+                "Pulling latest commits, running boundary & smoke verification"
+                + (" and hot-restarting server…" if url else "… (auto-rolls back on any failure)")
+            )
+
+    def rollback_now(self) -> None:
+        url, tok = self._target()
+        if not messagebox.askyesno(
+            "Rollback Ogun",
+            f"Roll back {'remote server ' + url if url else 'local Ogun'} to its last known-good commit?",
+            parent=self.top,
+        ):
+            return
+        if self.app.ctl.rollback_app_update(url, tok):
+            self._set_busy(True)
+            self.summary.set("Rolling back to last known-good commit…")
+
+    def show_status(self, st: UpdateStatus) -> None:
+        self._set_busy(False)
+        lines: list[tuple[str, str]] = [
+            (f"Target:          {st.target}\n", "step"),
+            (f"Current commit:  {st.current_sha}  (branch: {st.branch})\n", ""),
+            (f"Working tree:    {'DIRTY (commit/stash before updating)' if st.dirty else 'clean'}\n",
+             "warn" if st.dirty else "ok"),
+            (f"Last known-good: {st.last_good_sha or 'none recorded yet'}\n", "dim"),
+            (f"Commits behind:  {st.commits_behind} ({st.remote}/{st.branch})\n",
+             "step" if st.commits_behind else "ok"),
+        ]
+        if st.error:
+            lines.append((f"\nWarning: {st.error}\n", "fail"))
+        if st.pending_commits:
+            lines.append(("\nPending commits on GitHub:\n", "head"))
+            for c in st.pending_commits:
+                lines.append((f"  • {c}\n", ""))
+        self._write_log(lines)
+        if st.error:
+            self.summary.set(st.error)
+        elif st.commits_behind > 0:
+            self.summary.set(f"{st.commits_behind} new commit(s) ready. Click 'Update & Verify' to apply safely.")
+        else:
+            self.summary.set(f"Up to date at {st.current_sha}.")
+
+    def show_outcome(self, out: UpdateOutcome) -> None:
+        self._set_busy(False)
+        tag = "ok" if out.ok else "fail"
+        lines: list[tuple[str, str]] = [
+            (f"Target:   {out.target}\n", "step"),
+            (f"Result:   {out.message}\n", tag),
+            (f"Commit:   {out.previous_sha} -> {out.current_sha}\n", ""),
+        ]
+        if out.checks:
+            lines.append(("\nVerification gate:\n", "head"))
+            for name, passed, detail in out.checks:
+                lines.append((f"  [{'PASS' if passed else 'FAIL'}] {name}\n", "ok" if passed else "fail"))
+                if not passed and detail:
+                    lines.append((f"    {detail.strip()[:400]}\n", "dim"))
+        self._write_log(lines)
+        self.summary.set(out.message)
+        if out.ok and out.restart_required and out.target == "local":
+            self.relaunch_btn.configure(state="normal")
+
+    def show_error(self, message: str) -> None:
+        self._set_busy(False)
+        self._write_log([(f"Error: {message}\n", "fail")])
+        self.summary.set(message)
+
+    def close(self) -> None:
+        if self.app.update_dialog is self:
+            self.app.update_dialog = None
+        try:
             self.top.destroy()
         except tk.TclError:
             pass

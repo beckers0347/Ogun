@@ -10,6 +10,9 @@ Message kinds put on the queue:
     "upgrade_result"  outcome after the user approved
     "upgrade_rejected" the user rejected; nothing was changed
     "upgrade_error"   proposing or applying failed
+    "update_status"   UpdateStatus from local git or remote Ogun server
+    "update_result"   UpdateOutcome after applying or rolling back an update
+    "update_error"    checking, applying, or rolling back an update failed
 """
 
 from __future__ import annotations
@@ -30,6 +33,7 @@ from ogun.core.config import OgunConfig
 from ogun.core.llm_client import LLMClient, LLMError, start_hint
 from ogun.core.model_router import select_model_for_task
 from ogun.core.types import CodingOutcome, HardwareProfile
+from ogun.core.updater import OgunUpdater, RemoteUpdaterClient, UpdateStatus
 from ogun.core.workspace import Workspace
 from ogun.reasoning.evaluator import default_n
 from ogun.reasoning.self_evolve import (
@@ -75,6 +79,7 @@ class RunRequest:
 LoopFactory = Callable[[RunRequest, Callable[[LoopEvent], None], threading.Event], CodingLoop]
 EngineFactory = Callable[[str | None], SelfEvolutionEngine]
 ToolSmithFactory = Callable[[str | None], ToolSmith]
+UpdaterFactory = Callable[[str | None, str | None], OgunUpdater | RemoteUpdaterClient]
 
 
 def _auto_select_model(
@@ -346,15 +351,19 @@ class PendingUpgrade:
 class Controller:
     def __init__(self, loop_factory: LoopFactory = default_loop_factory,
                  engine_factory: EngineFactory = default_engine_factory, ext_root: str | Path = OGUN_ROOT,
-                 toolsmith_factory: ToolSmithFactory = default_toolsmith_factory):
+                 toolsmith_factory: ToolSmithFactory = default_toolsmith_factory,
+                 updater_factory: UpdaterFactory | None = None):
         self.loop_factory = loop_factory
         self.engine_factory = engine_factory
         self.toolsmith_factory = toolsmith_factory
+        self.updater_factory = updater_factory
         self.tool_requests: list[ToolNeed] = []
         self.ext_root = Path(ext_root)
         self.queue: queue.Queue[UiMessage] = queue.Queue()
         self.state = State.IDLE
         self.upgrade_state = UpgradeState.IDLE
+        self.updating = False
+        self.update_status: UpdateStatus | None = None
         self.pending: PendingUpgrade | None = None
         self.roadmap = Roadmap()
         self.extensions: list[ExtensionRow] = []
@@ -505,6 +514,76 @@ class Controller:
             self.upgrade_state = UpgradeState.IDLE
             self.queue.put(UiMessage("upgrade_rejected", None))
 
+    # --------------------------------------------------------- app updates
+    def _make_updater(self, server_url: str | None = None,
+                      server_token: str | None = None) -> OgunUpdater | RemoteUpdaterClient:
+        url = (server_url or "").strip() or None
+        tok = (server_token or "").strip() or None
+        if self.updater_factory is not None:
+            return self.updater_factory(url, tok)
+        if url:
+            return RemoteUpdaterClient(url, token=tok)
+        return OgunUpdater(self.ext_root)
+
+    def check_for_updates(self, server_url: str | None = None, server_token: str | None = None,
+                          *, fetch: bool = True) -> bool:
+        """Check local git or a remote Ogun server for newer commits off the UI thread."""
+        if self.updating:
+            return False
+        self.updating = True
+
+        def work() -> None:
+            try:
+                updater = self._make_updater(server_url, server_token)
+                status = updater.check(fetch=fetch) if isinstance(updater, RemoteUpdaterClient) else updater.status(fetch=fetch)
+                self.queue.put(UiMessage("update_status", status))
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put(UiMessage("update_error", f"Update check failed: {exc}"))
+        threading.Thread(target=work, daemon=True, name="ogun-update-check").start()
+        return True
+
+    def apply_app_update(self, server_url: str | None = None, server_token: str | None = None,
+                         *, run_smoke_checks: bool = True) -> bool:
+        """Pull, verify, and (for remote servers) hot-restart Ogun on a daemon thread."""
+        if self.updating:
+            return False
+        url = (server_url or "").strip() or None
+        if not url and self.state is not State.IDLE:
+            self.queue.put(UiMessage("update_error", "Stop the running task before updating local Ogun."))
+            return False
+        self.updating = True
+
+        def work() -> None:
+            try:
+                updater = self._make_updater(url, server_token)
+                outcome = updater.apply(run_smoke_checks=run_smoke_checks)
+                self.queue.put(UiMessage("update_result", outcome))
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put(UiMessage("update_error", f"Update failed: {exc}"))
+        threading.Thread(target=work, daemon=True, name="ogun-update-apply").start()
+        return True
+
+    def rollback_app_update(self, server_url: str | None = None, server_token: str | None = None,
+                            *, target_sha: str | None = None) -> bool:
+        """Roll back local Ogun or a remote Ogun server to the last known-good commit."""
+        if self.updating:
+            return False
+        url = (server_url or "").strip() or None
+        if not url and self.state is not State.IDLE:
+            self.queue.put(UiMessage("update_error", "Stop the running task before rolling back local Ogun."))
+            return False
+        self.updating = True
+
+        def work() -> None:
+            try:
+                updater = self._make_updater(url, server_token)
+                outcome = updater.rollback(target_sha=target_sha)
+                self.queue.put(UiMessage("update_result", outcome))
+            except Exception as exc:  # noqa: BLE001
+                self.queue.put(UiMessage("update_error", f"Rollback failed: {exc}"))
+        threading.Thread(target=work, daemon=True, name="ogun-update-rollback").start()
+        return True
+
     # --------------------------------------------------------------- worker
     def _run(self, req: RunRequest, cancel: threading.Event) -> None:
         loop: CodingLoop | None = None
@@ -567,5 +646,10 @@ class Controller:
                     self.pending, self.upgrade_state = None, UpgradeState.IDLE
             elif msg.kind in ("upgrade_result", "upgrade_error"):
                 self.pending, self.upgrade_state = None, UpgradeState.IDLE
+            elif msg.kind == "update_status":
+                self.updating = False
+                self.update_status = msg.payload
+            elif msg.kind in ("update_result", "update_error"):
+                self.updating = False
             out.append(msg)
         return out
