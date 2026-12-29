@@ -27,6 +27,9 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, urlparse
 
+from ogun.core import hardware
+from ogun.core.config import OgunConfig
+from ogun.core.litellm_proxy import ComfyUIClient, loaded_ollama_models, unload_ollama_models
 from ogun.core.updater import (
     DEFAULT_SMOKE_TESTS,
     RESTART_EXIT_CODE,
@@ -50,6 +53,8 @@ class OgunControlServer(ThreadingHTTPServer):
         is_busy: Callable[[], bool] | None = None,
         allow_restart: bool = True,
         restart_delay_s: float = 0.35,
+        ollama_url: str | None = None,
+        comfyui_url: str | None = None,
     ):
         super().__init__(server_address, _ControlHandler)
         self.updater = updater
@@ -57,6 +62,9 @@ class OgunControlServer(ThreadingHTTPServer):
         self.is_busy = is_busy or (lambda: False)
         self.allow_restart = allow_restart
         self.restart_delay_s = restart_delay_s
+        cfg = OgunConfig.from_env()
+        self.ollama_url = (ollama_url or cfg.ollama_url).rstrip("/")
+        self.comfyui_url = (comfyui_url or cfg.comfyui_url).rstrip("/")
         self.started_at = time.monotonic()
         self.exit_code = 0
         self._restart_lock = threading.Lock()
@@ -143,6 +151,27 @@ class _ControlHandler(BaseHTTPRequestHandler):
             )
             return
 
+        if parsed.path == "/hardware":
+            prof = hardware.probe()
+            free_vram = hardware.gpu_free_gb()
+            comfy = ComfyUIClient(self.server.comfyui_url)
+            loaded = loaded_ollama_models(self.server.ollama_url, timeout=2.5)
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "physical_cores": prof.physical_cores,
+                    "ram_gb": prof.ram_gb,
+                    "vram_gb": prof.vram_gb,
+                    "free_vram_gb": round(free_vram, 2) if free_vram is not None else None,
+                    "gpu_name": prof.gpu_name,
+                    "tier": prof.tier,
+                    "ollama_loaded_models": loaded,
+                    "comfyui_online": comfy.is_online(),
+                },
+            )
+            return
+
         if parsed.path == "/update/check":
             qs = parse_qs(parsed.query)
             fetch_val = (qs.get("fetch") or ["1"])[0].strip().lower()
@@ -155,6 +184,34 @@ class _ControlHandler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
+        if parsed.path == "/vram/release":
+            if not self._require_auth():
+                return
+            body = self._read_json()
+            target = str(body.get("target") or "all").strip().lower()
+            keep_model = body.get("keep_model")
+            unloaded: list[str] = []
+            comfy_freed = False
+            if target in ("ollama", "all"):
+                unloaded = unload_ollama_models(
+                    self.server.ollama_url,
+                    keep=str(keep_model) if keep_model else None,
+                )
+            if target in ("comfyui", "all"):
+                comfy_freed = ComfyUIClient(self.server.comfyui_url).free_vram()
+            free_vram = hardware.gpu_free_gb()
+            self._send_json(
+                HTTPStatus.OK,
+                {
+                    "ok": True,
+                    "target": target,
+                    "unloaded_ollama": unloaded,
+                    "comfyui_freed": comfy_freed,
+                    "free_vram_gb": round(free_vram, 2) if free_vram is not None else None,
+                },
+            )
+            return
+
         if parsed.path not in ("/update/apply", "/update/rollback"):
             self._send_json(HTTPStatus.NOT_FOUND, {"ok": False, "error": "not_found"})
             return
@@ -204,6 +261,8 @@ def create_server(
     smoke_tests: tuple[str, ...] = DEFAULT_SMOKE_TESTS,
     allow_restart: bool = True,
     restart_delay_s: float = 0.35,
+    ollama_url: str | None = None,
+    comfyui_url: str | None = None,
 ) -> OgunControlServer:
     updater = OgunUpdater(repo_root=repo_root, remote=remote, branch=branch, smoke_tests=smoke_tests)
     return OgunControlServer(
@@ -213,6 +272,8 @@ def create_server(
         is_busy=is_busy,
         allow_restart=allow_restart,
         restart_delay_s=restart_delay_s,
+        ollama_url=ollama_url,
+        comfyui_url=comfyui_url,
     )
 
 

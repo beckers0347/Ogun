@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import ctypes
+import json
 import os
 import platform
 import shutil
 import subprocess
+import urllib.error
+import urllib.request
 
 from .types import HardwareProfile
 
@@ -190,3 +193,33 @@ def build_profile(cores: int, ram_gb: float, vram_gb: float, gpu_name: str | Non
 def probe() -> HardwareProfile:
     vram, name = gpu_vram_gb()
     return build_profile(physical_cores(), total_ram_gb(), vram, name)
+
+
+def probe_remote(server_url: str, *, timeout: float = 3.0) -> tuple[HardwareProfile, float | None] | None:
+    """Query a remote Ogun inference server's ``GET /hardware`` endpoint for its GPU & RAM."""
+    url = server_url.rstrip("/") + "/hardware"
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as resp:
+            if getattr(resp, "status", 200) != 200:
+                return None
+            data = json.loads(resp.read().decode("utf-8"))
+        if not isinstance(data, dict) or not data.get("ok"):
+            return None
+        cores = max(1, int(data.get("physical_cores") or 4))
+        ram_gb = float(data.get("ram_gb") or 16.0)
+        vram_gb = float(data.get("vram_gb") or 0.0)
+        gpu_name = data.get("gpu_name") or None
+        raw_free = data.get("free_vram_gb")
+        free_vram = float(raw_free) if raw_free is not None else None
+        return build_profile(cores, ram_gb, vram_gb, gpu_name), free_vram
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError, TypeError):
+        return None
+
+
+def probe_target(server_url: str | None = None, *, timeout: float = 3.0) -> HardwareProfile:
+    """Return remote inference server hardware when reachable, otherwise probe the local PC."""
+    if server_url and server_url.strip():
+        remote = probe_remote(server_url.strip(), timeout=timeout)
+        if remote is not None:
+            return remote[0]
+    return probe()

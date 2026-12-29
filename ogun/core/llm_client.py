@@ -38,8 +38,13 @@ REASONING_SAMPLING = {
 
 
 def start_hint(exc: BaseException) -> str:
-    """'Start Ollama' only helps when the server could not be reached at all."""
-    return "\nStart Ollama with:  ollama serve" if "Cannot reach" in str(exc) else ""
+    """'Start Ollama' only helps when a local server could not be reached at all."""
+    msg = str(exc)
+    if "Cannot reach" not in msg:
+        return ""
+    if ("http://" in msg or "https://" in msg) and "127.0.0.1" not in msg and "localhost" not in msg:
+        return "\nCheck Tailscale/network connectivity and verify Ollama is bound to 0.0.0.0:11434 on your server."
+    return "\nStart Ollama with:  ollama serve"
 
 
 SERVER_ERROR_RETRIES = 3    # retry transient HTTP 5xx (e.g. llama-server cold start) up to 3 times
@@ -154,6 +159,28 @@ class LLMClient:
         data = self._get(self.config.ollama_url.rstrip("/") + "/api/tags")
         return [m["name"] for m in data.get("models", [])]
 
+    def unload_loaded_models(self, *, keep: str | None = None) -> list[str]:
+        """Evict resident Ollama models from VRAM (``keep_alive: 0``) for clean VRAM handoff."""
+        if self.config.backend != "ollama":
+            return []
+        base = self.config.ollama_url.rstrip("/")
+        try:
+            loaded = self._get(base + "/api/ps").get("models", [])
+        except (LLMError, ValueError, OSError):
+            return []
+        unloaded: list[str] = []
+        for entry in loaded:
+            name = str(entry.get("name") or "").strip()
+            if not name or (keep and name == keep):
+                continue
+            try:
+                self._post(base + "/api/generate", {"model": name, "prompt": "", "keep_alive": 0, "stream": False},
+                           stream=False)
+                unloaded.append(name)
+            except (LLMError, ValueError, OSError):
+                pass
+        return unloaded
+
     @staticmethod
     def pick_model(candidates: Sequence[str], installed: Sequence[str]) -> str | None:
         """First candidate that is installed. ``qwen2.5-coder:7b`` also matches
@@ -224,7 +251,12 @@ class LLMClient:
         weights = next((m.get("size", 0) for m in tags if m.get("name") == model), 0) / 1024**3
         cache = os.environ.get("OLLAMA_KV_CACHE_TYPE", "f16")
         per_token = hardware.kv_bytes_per_token(info, cache)
-        free = hardware.gpu_free_gb()
+        if self.config.is_remote_inference:
+            # Never measure the local PC's GPU when inference runs on a dedicated remote server.
+            remote = hardware.probe_remote(self.config.server_url) if self.config.server_url else None
+            free = remote[1] if remote is not None else None
+        else:
+            free = hardware.gpu_free_gb()
         if not weights or not per_token or free is None:
             return self.profile
         # VRAM Ollama already holds is reclaimable: this model is reloaded at the new size and

@@ -239,3 +239,161 @@ def test_ui_controller_update_and_drain_guard(tmp_path: Path) -> None:
     assert isinstance(rb, UpdateOutcome)
     assert rb.ok and rb.rolled_back
     assert not ctl.updating
+
+
+def test_single_inference_host_derives_remote_endpoints(monkeypatch) -> None:
+    from ogun.core.config import OgunConfig
+
+    for key in (
+        "OGUN_INFERENCE_HOST", "OGUN_OLLAMA_URL", "OLLAMA_HOST_URL",
+        "OGUN_COMFYUI_URL", "OGUN_LITELLM_URL", "OGUN_OMNI_URL", "OGUN_SERVER_URL",
+    ):
+        monkeypatch.delenv(key, raising=False)
+
+    monkeypatch.setenv("OGUN_INFERENCE_HOST", "100.64.0.5")
+    cfg = OgunConfig.from_env()
+    assert cfg.is_remote_inference is True
+    assert cfg.inference_host == "100.64.0.5"
+    assert cfg.ollama_url == "http://100.64.0.5:11434"
+    assert cfg.comfyui_url == "http://100.64.0.5:8188"
+    assert cfg.litellm_url == "http://100.64.0.5:4000/v1"
+    assert cfg.omni_url == "http://100.64.0.5:8091/v1"
+    assert cfg.server_url == "http://100.64.0.5:8765"
+
+    # Local default remains non-remote
+    monkeypatch.delenv("OGUN_INFERENCE_HOST", raising=False)
+    local_cfg = OgunConfig.from_env()
+    assert local_cfg.is_remote_inference is False
+    # with_inference_host switches cleanly at runtime (used by Desktop App)
+    switched = local_cfg.with_inference_host("http://100.64.0.9:11434", server_token="tok")
+    assert switched.is_remote_inference is True
+    assert switched.ollama_url == "http://100.64.0.9:11434"
+    assert switched.server_url == "http://100.64.0.9:8765"
+    assert switched.server_token == "tok"
+
+
+def test_remote_fit_context_uses_server_vram_not_local_gpu(monkeypatch) -> None:
+    from ogun.core import hardware
+    from ogun.core.config import OgunConfig
+    from ogun.core.llm_client import LLMClient
+
+    qwen14 = {
+        "general.architecture": "qwen2",
+        "qwen2.block_count": 48,
+        "qwen2.attention.head_count": 40,
+        "qwen2.attention.head_count_kv": 8,
+        "qwen2.embedding_length": 5120,
+        "qwen2.context_length": 32768,
+    }
+    monkeypatch.setenv("OLLAMA_KV_CACHE_TYPE", "q8_0")
+    # Simulate local PC GPU jammed by Unreal Engine (0.2 GB free), while remote 24 GB server has 22 GB free
+    monkeypatch.setattr(hardware, "gpu_free_gb", lambda: 0.2)
+    remote_prof = hardware.build_profile(16, 64.0, 24.0, "NVIDIA GeForce RTX 3090")
+    monkeypatch.setattr(hardware, "probe_remote", lambda _url, timeout=3.0: (remote_prof, 22.0))
+
+    cfg = OgunConfig().with_inference_host("100.64.0.5")
+    client = LLMClient(cfg, remote_prof, model="qwen2.5-coder:14b")
+    monkeypatch.setattr(client, "_post", lambda _u, _p, stream=False: {"model_info": qwen14})
+    monkeypatch.setattr(
+        client,
+        "_get",
+        lambda u: {"models": [{"name": "qwen2.5-coder:14b", "size": 9.0e9}]} if u.endswith("/api/tags") else {"models": []},
+    )
+    fitted = client.fit_context()
+    # Must stay at full 16384 (22 GB free on server), NOT shrunk by local PC's 0.2 GB free!
+    assert fitted.num_ctx == 16384
+    assert client.ctx_note == ""
+
+
+def test_hardware_endpoint_and_vram_handoff(tmp_path: Path) -> None:
+    import json
+    from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+    from ogun.core import hardware
+    from ogun.core.litellm_proxy import ComfyUIClient
+
+    events: list[tuple[str, str]] = []
+
+    class FakeBackend(BaseHTTPRequestHandler):
+        def log_message(self, format, *args):  # noqa: A002
+            pass
+
+        def _reply(self, payload: dict) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def do_GET(self):  # noqa: N802
+            if self.path == "/api/ps":
+                self._reply({"models": [{"name": "qwen2.5-coder:14b"}]})
+            elif self.path == "/system_stats":
+                self._reply({"system": {"os": "linux"}})
+            elif self.path.startswith("/history/p1"):
+                self._reply({"p1": {"outputs": {"10": {"images": [{"filename": "render.png"}]}}}})
+            else:
+                self._reply({})
+
+        def do_POST(self):  # noqa: N802
+            length = int(self.headers.get("Content-Length") or "0")
+            body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+            events.append((self.path, json.dumps(body, sort_keys=True)))
+            if self.path == "/api/generate":
+                self._reply({"done": True})
+            elif self.path == "/free":
+                self._reply({"ok": True})
+            elif self.path == "/prompt":
+                self._reply({"prompt_id": "p1"})
+            else:
+                self._reply({})
+
+    fake = ThreadingHTTPServer(("127.0.0.1", 0), FakeBackend)
+    fake_t = threading.Thread(target=fake.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    fake_t.start()
+    fake_url = f"http://127.0.0.1:{fake.server_port}"
+
+    _, _, target = _make_git_fixture(tmp_path)
+    server = create_server(
+        "127.0.0.1",
+        0,
+        repo_root=target,
+        token="vram-secret",
+        ollama_url=fake_url,
+        comfyui_url=fake_url,
+        allow_restart=False,
+    )
+    srv_t = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    srv_t.start()
+    srv_url = f"http://127.0.0.1:{server.server_port}"
+    try:
+        # 1. GET /hardware + hardware.probe_remote
+        client = RemoteUpdaterClient(srv_url, token="vram-secret")
+        hw = client.hardware()
+        assert hw["ok"] is True
+        assert hw["ollama_loaded_models"] == ["qwen2.5-coder:14b"]
+        assert hw["comfyui_online"] is True
+        probed = hardware.probe_remote(srv_url)
+        assert probed is not None and probed[0].tier in (1, 2, 3)
+
+        # 2. POST /vram/release unloads Ollama and frees ComfyUI VRAM
+        rel = client.release_vram(target="all")
+        assert rel["ok"] is True
+        assert rel["unloaded_ollama"] == ["qwen2.5-coder:14b"]
+        assert rel["comfyui_freed"] is True
+
+        # 3. ComfyUIClient.queue_and_wait performs Ollama unload -> /prompt -> /free in order
+        events.clear()
+        comfy = ComfyUIClient(fake_url)
+        files = comfy.queue_and_wait({"1": {}}, ollama_url=fake_url, release_after=True)
+        assert files == ["render.png"]
+        paths = [p for p, _ in events]
+        assert paths == ["/api/generate", "/prompt", "/free"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        srv_t.join(timeout=5.0)
+        fake.shutdown()
+        fake.server_close()
+        fake_t.join(timeout=5.0)

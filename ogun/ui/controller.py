@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlparse
 
 from ogun.coding.events import LoopEvent, Step
 from ogun.coding.extensions_bridge import OGUN_ROOT, ExtensionBridge, ExtensionRow
@@ -74,6 +75,9 @@ class RunRequest:
     max_attempts: int = 5
     scope: str = "auto"  # "auto" | "single" | "milestones"
     candidates: int | None = None
+    inference_host: str | None = None
+    server_url: str | None = None
+    server_token: str | None = None
 
 
 LoopFactory = Callable[[RunRequest, Callable[[LoopEvent], None], threading.Event], CodingLoop]
@@ -118,8 +122,12 @@ def _auto_select_model(
 def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], cancel: threading.Event) -> CodingLoop:
     from ogun.core.model_router import ROUTE_CANDIDATES
 
-    cfg = OgunConfig.from_env()
-    prof = hardware.probe()
+    cfg = OgunConfig.from_env().with_inference_host(
+        req.inference_host,
+        server_url=req.server_url,
+        server_token=req.server_token,
+    )
+    prof = hardware.probe_target(cfg.server_url)
     model, route, reason = _auto_select_model(req.task, cfg, prof, scope=req.scope, explicit=req.model)
     worker_client: LLMClient | None = None
     primary_model = model
@@ -176,8 +184,11 @@ def default_toolsmith_factory(model: str | None) -> ToolSmith:
     return ToolSmith(OGUN_ROOT, llm=client)
 
 
-def tier_badge(profile: HardwareProfile) -> str:
+def tier_badge(profile: HardwareProfile, remote_host: str | None = None) -> str:
     gpu = profile.gpu_name.replace("NVIDIA ", "").replace("GeForce ", "") if profile.gpu_name else "CPU only"
+    if remote_host:
+        vram = f"{round(profile.vram_gb):d}GB VRAM • " if profile.vram_gb >= 1 else ""
+        return f"Server ({remote_host}) • Tier {profile.tier} • {vram}{gpu}"
     return f"Tier {profile.tier} • {round(profile.ram_gb):d}GB RAM • {gpu}"
 
 
@@ -364,6 +375,9 @@ class Controller:
         self.upgrade_state = UpgradeState.IDLE
         self.updating = False
         self.update_status: UpdateStatus | None = None
+        self.inference_host: str = ""
+        self.server_url: str = ""
+        self.server_token: str = ""
         self.pending: PendingUpgrade | None = None
         self.roadmap = Roadmap()
         self.extensions: list[ExtensionRow] = []
@@ -399,26 +413,51 @@ class Controller:
             return not worker.is_alive()
         return True
 
+    def set_remote_config(
+        self,
+        inference_host: str | None = None,
+        server_url: str | None = None,
+        server_token: str | None = None,
+    ) -> None:
+        self.inference_host = (inference_host or "").strip()
+        self.server_url = (server_url or "").strip()
+        self.server_token = (server_token or "").strip()
+
+    def build_config(self) -> OgunConfig:
+        return OgunConfig.from_env().with_inference_host(
+            self.inference_host or None,
+            server_url=self.server_url or None,
+            server_token=self.server_token or None,
+        )
+
     def load_models(self, config: OgunConfig | None = None, probe: Callable[[], HardwareProfile] = hardware.probe) -> None:
-        """Probe hardware and list installed tags off the UI thread."""
+        """Probe hardware (remote server if configured, else local) and list installed tags off the UI thread."""
         def work() -> None:
-            prof = probe()
-            client = LLMClient(config or OgunConfig.from_env(), prof)
+            cfg = config or self.build_config()
+            if probe is hardware.probe and cfg.server_url:
+                prof = hardware.probe_target(cfg.server_url)
+            else:
+                prof = probe()
+            client = LLMClient(cfg, prof)
             try:
                 installed = client.installed_models()
                 err = ""
             except LLMError as exc:
                 installed, err = [], str(exc)
             preferred = LLMClient.pick_model(prof.model_candidates, installed) or prof.preferred_model
+            remote_host = cfg.inference_host or (
+                urlparse(cfg.ollama_url).hostname if cfg.is_remote_inference else None
+            )
             self.queue.put(UiMessage("models", {"profile": prof, "installed": installed,
-                                                "preferred": preferred, "error": err}))
+                                                "preferred": preferred, "error": err,
+                                                "remote_host": remote_host}))
         threading.Thread(target=work, daemon=True, name="ogun-models").start()
 
     def warm_up(self) -> None:
         """Load the default coding model in the background when the app opens, so the first task starts quickly."""
         def work() -> None:
-            cfg = OgunConfig.from_env()
-            prof = hardware.probe()
+            cfg = self.build_config()
+            prof = hardware.probe_target(cfg.server_url)
             client = LLMClient(cfg, prof)
             try:
                 installed = client.installed_models()

@@ -88,6 +88,43 @@ def _http_ok(url: str, timeout: float = 2.0) -> bool:
         return False
 
 
+def loaded_ollama_models(ollama_url: str = "http://127.0.0.1:11434", timeout: float = 5.0) -> list[str]:
+    """Return names of models currently resident in Ollama VRAM via ``GET /api/ps``."""
+    base = ollama_url.rstrip("/")
+    try:
+        with urllib.request.urlopen(base + "/api/ps", timeout=timeout) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        return [str(m.get("name")) for m in data.get("models", []) if m.get("name")]
+    except (urllib.error.URLError, TimeoutError, OSError, ValueError):
+        return []
+
+
+def unload_ollama_models(
+    ollama_url: str = "http://127.0.0.1:11434",
+    *,
+    keep: str | None = None,
+    timeout: float = 15.0,
+) -> list[str]:
+    """Ask Ollama to evict resident models (``keep_alive: 0``) before ComfyUI claims VRAM."""
+    base = ollama_url.rstrip("/")
+    unloaded: list[str] = []
+    for name in loaded_ollama_models(base, timeout=min(timeout, 5.0)):
+        if keep and name == keep:
+            continue
+        req = urllib.request.Request(
+            base + "/api/generate",
+            data=json.dumps({"model": name, "prompt": "", "keep_alive": 0, "stream": False}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout):
+                unloaded.append(name)
+        except (urllib.error.URLError, TimeoutError, OSError):
+            pass
+    return unloaded
+
+
 def probe_local_toolchain(cfg: OgunConfig | None = None) -> LocalToolchainStatus:
     """Inspect available local DCC + multimodal inference runtimes without starting anything."""
     cfg = cfg or OgunConfig.from_env()
@@ -213,6 +250,20 @@ class ComfyUIClient:
     def is_online(self) -> bool:
         return _http_ok(self.base_url + "/system_stats")
 
+    def free_vram(self, timeout: float = 10.0) -> bool:
+        """Ask ComfyUI to unload models and free GPU memory via ``POST /free``."""
+        req = urllib.request.Request(
+            self.base_url + "/free",
+            data=json.dumps({"unload_models": True, "free_memory": True}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                return 200 <= getattr(resp, "status", 200) < 300
+        except (urllib.error.URLError, TimeoutError, OSError):
+            return False
+
     @staticmethod
     def qwen_image_workflow(
         prompt: str,
@@ -258,27 +309,44 @@ class ComfyUIClient:
             "10": {"class_type": "SaveImage", "inputs": {"images": ["9", 0], "filename_prefix": prefix}},
         }
 
-    def queue_and_wait(self, workflow: dict[str, Any]) -> list[str]:
-        """Submit a ComfyUI API workflow and wait for generated image filenames."""
-        req = urllib.request.Request(
-            self.base_url + "/prompt",
-            data=json.dumps({"prompt": workflow}).encode("utf-8"),
-            headers={"Content-Type": "application/json"},
-            method="POST",
-        )
-        with urllib.request.urlopen(req, timeout=30.0) as resp:
-            prompt_id = json.loads(resp.read().decode("utf-8"))["prompt_id"]
-        deadline = time.monotonic() + self.timeout
-        while time.monotonic() < deadline:
-            with urllib.request.urlopen(self.base_url + f"/history/{prompt_id}", timeout=15.0) as resp:
-                hist = json.loads(resp.read().decode("utf-8"))
-            if prompt_id in hist:
-                outputs = hist[prompt_id].get("outputs") or {}
-                files: list[str] = []
-                for node_out in outputs.values():
-                    for img in node_out.get("images") or []:
-                        if img.get("filename"):
-                            files.append(img["filename"])
-                return files
-            time.sleep(1.0)
-        raise TimeoutError(f"ComfyUI workflow {prompt_id} timed out after {self.timeout:.0f}s")
+    def queue_and_wait(
+        self,
+        workflow: dict[str, Any],
+        *,
+        ollama_url: str | None = None,
+        release_after: bool = False,
+    ) -> list[str]:
+        """Submit a ComfyUI API workflow and wait for generated image filenames.
+
+        When ``ollama_url`` is provided, unloads resident Ollama models first so both engines
+        share a 24 GB GPU without OOMing or spilling to system RAM. Set ``release_after=True``
+        to free ComfyUI VRAM once the render finishes.
+        """
+        if ollama_url:
+            unload_ollama_models(ollama_url)
+        try:
+            req = urllib.request.Request(
+                self.base_url + "/prompt",
+                data=json.dumps({"prompt": workflow}).encode("utf-8"),
+                headers={"Content-Type": "application/json"},
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=30.0) as resp:
+                prompt_id = json.loads(resp.read().decode("utf-8"))["prompt_id"]
+            deadline = time.monotonic() + self.timeout
+            while time.monotonic() < deadline:
+                with urllib.request.urlopen(self.base_url + f"/history/{prompt_id}", timeout=15.0) as resp:
+                    hist = json.loads(resp.read().decode("utf-8"))
+                if prompt_id in hist:
+                    outputs = hist[prompt_id].get("outputs") or {}
+                    files: list[str] = []
+                    for node_out in outputs.values():
+                        for img in node_out.get("images") or []:
+                            if img.get("filename"):
+                                files.append(img["filename"])
+                    return files
+                time.sleep(1.0)
+            raise TimeoutError(f"ComfyUI workflow {prompt_id} timed out after {self.timeout:.0f}s")
+        finally:
+            if release_after:
+                self.free_vram()

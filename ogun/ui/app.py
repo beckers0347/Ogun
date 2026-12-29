@@ -139,17 +139,22 @@ class OgunApp:
         self.repo = tk.StringVar(value=self.settings.get("repo") or os.getcwd())
         self.test_cmd = tk.StringVar(value=self.settings.get("test_command", ""))
         self.scope = tk.StringVar(value=self.settings.get("scope", "Auto"))
+        self.inference_host = tk.StringVar(
+            value=self.settings.get("inference_host") or os.environ.get("OGUN_INFERENCE_HOST", "")
+        )
         self.server_url = tk.StringVar(value=self.settings.get("server_url") or os.environ.get("OGUN_SERVER_URL", ""))
         self.server_token = tk.StringVar(
             value=self.settings.get("server_token") or os.environ.get("OGUN_SERVER_TOKEN", "")
         )
-        self.update_btn_text = tk.StringVar(value="Update Ogun")
+        self.update_btn_text = tk.StringVar(value="Server & Updates")
         self.upgrade_dialog: UpgradeDialog | None = None
         self.update_dialog: SoftwareUpdateDialog | None = None
         self.badge = tk.StringVar(value="Probing hardware…")
         self.status = tk.StringVar(value="Ready")
         self._streamed = False
         self._started = 0.0
+
+        self._sync_remote_config()
 
         root.title("Ogun — Coding Bot")
         root.geometry("1280x800")
@@ -159,7 +164,7 @@ class OgunApp:
         root.protocol("WM_DELETE_WINDOW", self.close)
         self.ctl.load_models()
         self.ctl.load_extensions()
-        self.ctl.check_for_updates(self.server_url.get().strip() or None,
+        self.ctl.check_for_updates(self._effective_update_url(),
                                    self.server_token.get().strip() or None, fetch=False)
         root.after(POLL_MS, self._poll)
 
@@ -324,9 +329,13 @@ class OgunApp:
         if not Path(self.repo.get()).is_dir():
             messagebox.showerror("Ogun", f"Project folder not found:\n{self.repo.get()}")
             return
+        self._sync_remote_config()
         req = RunRequest(task=task, repo=self.repo.get(), model=None,
                          test_command=self.test_cmd.get().strip() or None,
-                         scope=SCOPES.get(self.scope.get(), "auto"))
+                         scope=SCOPES.get(self.scope.get(), "auto"),
+                         inference_host=self.inference_host.get().strip() or None,
+                         server_url=self._effective_update_url(),
+                         server_token=self.server_token.get().strip() or None)
         if self.ctl.start(req):
             self._streamed = False
             self.prompt.delete("1.0", "end")
@@ -398,14 +407,35 @@ class OgunApp:
             self.upgrade_btn.configure(state="disabled")
             self.status.set(f"Writing tool '{need.name}' (nothing is installed or run until you approve)…")
 
+    def _sync_remote_config(self) -> None:
+        self.ctl.set_remote_config(
+            inference_host=self.inference_host.get(),
+            server_url=self.server_url.get(),
+            server_token=self.server_token.get(),
+        )
+
+    def _effective_update_url(self) -> str | None:
+        explicit = self.server_url.get().strip()
+        if explicit:
+            return explicit
+        return self.ctl.build_config().server_url
+
     def _save_ui_settings(self) -> None:
+        self._sync_remote_config()
         save_settings({
             "repo": self.repo.get(),
             "test_command": self.test_cmd.get(),
             "scope": self.scope.get(),
+            "inference_host": self.inference_host.get().strip(),
             "server_url": self.server_url.get().strip(),
             "server_token": self.server_token.get().strip(),
         })
+
+    def reconnect_inference(self) -> None:
+        self._save_ui_settings()
+        host = self.inference_host.get().strip()
+        self.badge.set(f"Connecting to {host}…" if host else "Probing local hardware…")
+        self.ctl.load_models()
 
     def open_updater(self) -> None:
         if self.update_dialog is not None:
@@ -447,9 +477,13 @@ class OgunApp:
     def handle(self, msg: UiMessage) -> None:
         if msg.kind == "models":
             info = msg.payload
-            self.badge.set(tier_badge(info["profile"]))
+            remote_host = info.get("remote_host")
+            self.badge.set(tier_badge(info["profile"], remote_host=remote_host))
             if info["error"]:
-                self.status.set("Ollama not reachable: start it with  ollama serve")
+                if remote_host:
+                    self.status.set(f"Inference server {remote_host} not reachable: check Tailscale & Ollama (:11434)")
+                else:
+                    self.status.set("Ollama not reachable: start it with  ollama serve")
         elif msg.kind == "event":
             self._on_event(msg.payload)
         elif msg.kind == "done":
@@ -655,13 +689,13 @@ class UpgradeDialog:
 
 
 class SoftwareUpdateDialog:
-    """One-click updater & rollback dialog for local Ogun or a live remote Ogun server."""
+    """Inference server connection + one-click updater & rollback dialog."""
 
     def __init__(self, app: OgunApp):
         self.app = app
         top = tk.Toplevel(app.root)
-        top.title("Update Ogun (Local / Live Server)")
-        top.geometry("760x500")
+        top.title("Ogun Server & Updates (Local / 24 GB Inference Server)")
+        top.geometry("780x540")
         top.configure(bg=C["bg"])
         top.transient(app.root)
         top.protocol("WM_DELETE_WINDOW", self.close)
@@ -672,22 +706,30 @@ class SoftwareUpdateDialog:
 
         ttk.Label(
             body,
-            text="Leave Server URL blank to update this local install, or point to your live 24 GB server "
-                 "(e.g. http://100.64.0.5:8765) for zero-downtime pull + verification + hot-restart.",
+            text="Recommended setup: enter your 24 GB server's Tailscale IP in Inference Host (e.g. 100.64.0.5) "
+                 "to route Ollama (:11434), ComfyUI (:8188), LiteLLM (:4000), and live updates (:8765) automatically. "
+                 "Leave both blank to run & update purely locally.",
             style="Muted.TLabel",
-            wraplength=720,
+            wraplength=740,
             justify="left",
         ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
 
-        ttk.Label(body, text="Server URL", style="Muted.TLabel").grid(row=1, column=0, sticky="w", padx=(0, 10), pady=3)
-        ttk.Entry(body, textvariable=app.server_url, width=56).grid(row=1, column=1, sticky="ew", pady=3)
+        ttk.Label(body, text="Inference Host", style="Muted.TLabel").grid(
+            row=1, column=0, sticky="w", padx=(0, 10), pady=3
+        )
+        ttk.Entry(body, textvariable=app.inference_host, width=56).grid(row=1, column=1, sticky="ew", pady=3)
 
-        ttk.Label(body, text="Auth Token", style="Muted.TLabel").grid(row=2, column=0, sticky="w", padx=(0, 10), pady=3)
-        ttk.Entry(body, textvariable=app.server_token, width=56, show="*").grid(row=2, column=1, sticky="ew", pady=3)
+        ttk.Label(body, text="Update URL (opt.)", style="Muted.TLabel").grid(
+            row=2, column=0, sticky="w", padx=(0, 10), pady=3
+        )
+        ttk.Entry(body, textvariable=app.server_url, width=56).grid(row=2, column=1, sticky="ew", pady=3)
+
+        ttk.Label(body, text="Auth Token", style="Muted.TLabel").grid(row=3, column=0, sticky="w", padx=(0, 10), pady=3)
+        ttk.Entry(body, textvariable=app.server_token, width=56, show="*").grid(row=3, column=1, sticky="ew", pady=3)
 
         log_frame = ttk.Frame(body, style="Panel.TFrame")
-        log_frame.grid(row=3, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
-        body.rowconfigure(3, weight=1)
+        log_frame.grid(row=4, column=0, columnspan=2, sticky="nsew", pady=(10, 10))
+        body.rowconfigure(4, weight=1)
         body.columnconfigure(1, weight=1)
 
         self.log = text_widget(log_frame, state="disabled")
@@ -697,26 +739,28 @@ class SoftwareUpdateDialog:
         self.log.pack(side="left", fill="both", expand=True)
 
         self.summary = tk.StringVar(value="Ready to check GitHub for updates.")
-        ttk.Label(body, textvariable=self.summary, style="Muted.TLabel", wraplength=720).grid(
-            row=4, column=0, columnspan=2, sticky="w", pady=(0, 8)
+        ttk.Label(body, textvariable=self.summary, style="Muted.TLabel", wraplength=740).grid(
+            row=5, column=0, columnspan=2, sticky="w", pady=(0, 8)
         )
 
         btns = ttk.Frame(body)
-        btns.grid(row=5, column=0, columnspan=2, sticky="ew")
+        btns.grid(row=6, column=0, columnspan=2, sticky="ew")
+        self.connect_btn = ttk.Button(btns, text="Apply & Reconnect", command=self.apply_host)
+        self.connect_btn.pack(side="left")
         self.check_btn = ttk.Button(btns, text="Check GitHub", command=self.check_now)
-        self.check_btn.pack(side="left")
+        self.check_btn.pack(side="left", padx=8)
         self.apply_btn = ttk.Button(btns, text="Update & Verify", style="Accent.TButton", command=self.apply_now)
-        self.apply_btn.pack(side="left", padx=8)
+        self.apply_btn.pack(side="left")
         self.rollback_btn = ttk.Button(btns, text="Rollback", command=self.rollback_now)
-        self.rollback_btn.pack(side="left")
+        self.rollback_btn.pack(side="left", padx=8)
         self.relaunch_btn = ttk.Button(btns, text="Relaunch App", command=self.app.relaunch_app, state="disabled")
-        self.relaunch_btn.pack(side="left", padx=8)
+        self.relaunch_btn.pack(side="left")
         self.close_btn = ttk.Button(btns, text="Close", command=self.close)
         self.close_btn.pack(side="right")
 
     def _set_busy(self, busy: bool) -> None:
         state = "disabled" if busy else "normal"
-        for btn in (self.check_btn, self.apply_btn, self.rollback_btn):
+        for btn in (self.connect_btn, self.check_btn, self.apply_btn, self.rollback_btn):
             btn.configure(state=state)
 
     def _write_log(self, lines: list[tuple[str, str]]) -> None:
@@ -728,8 +772,17 @@ class SoftwareUpdateDialog:
 
     def _target(self) -> tuple[str | None, str | None]:
         self.app._save_ui_settings()
-        return (self.app.server_url.get().strip() or None,
+        return (self.app._effective_update_url(),
                 self.app.server_token.get().strip() or None)
+
+    def apply_host(self) -> None:
+        self.app.reconnect_inference()
+        host = self.app.inference_host.get().strip()
+        self.summary.set(
+            f"Switched inference & updates to {host} (probing remote GPU & models…)"
+            if host else "Switched back to local inference & local updates."
+        )
+        self.check_now()
 
     def check_now(self) -> None:
         url, tok = self._target()

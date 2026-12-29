@@ -345,6 +345,16 @@ class RemoteUpdaterClient:
     def health(self, timeout: float = 5.0) -> dict[str, Any]:
         return self._request("GET", "/health", timeout=timeout)
 
+    def hardware(self, timeout: float = 5.0) -> dict[str, Any]:
+        return self._request("GET", "/hardware", timeout=timeout)
+
+    def release_vram(self, target: str = "all", *, keep_model: str | None = None,
+                     timeout: float = 30.0) -> dict[str, Any]:
+        payload: dict[str, Any] = {"target": target}
+        if keep_model:
+            payload["keep_model"] = keep_model
+        return self._request("POST", "/vram/release", payload, timeout=timeout)
+
     def check(self, fetch: bool = True) -> UpdateStatus:
         q = "1" if fetch else "0"
         data = self._request("GET", f"/update/check?fetch={q}", timeout=60.0)
