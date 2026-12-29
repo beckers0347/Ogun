@@ -242,13 +242,16 @@ class LLMClient:
 
     # ---------------------------------------------------------------- chat
     VISION_CANDIDATES: tuple[str, ...] = (
+        "qwen3-vl:8b",
+        "qwen2.5vl:7b",
+        "qwen3-omni-30b-a3b-instruct",
         "qwen3-omni:latest",
         "qwen2.5-omni:latest",
         "qwen2.5vl:latest",
-        "llava:latest",
-        "llava",
         "llama3.2-vision:latest",
         "llama3.2-vision",
+        "llava:latest",
+        "llava",
     )
 
     def _openai_messages(self, messages: Sequence[Message]) -> list[dict[str, Any]]:
@@ -292,10 +295,76 @@ class LLMClient:
             + (f"Task context: {task}" if task else "")
         )
         last_err: Exception | None = None
+        v_prof = dataclasses.replace(self.profile, num_ctx=min(self.profile.num_ctx, 8192))
         for vmodel in candidates:
-            vclient = LLMClient(self.config, self.profile, model=vmodel)
+            vclient = LLMClient(self.config, v_prof, model=vmodel)
+            vclient.reasons()
+            vclient.think = False
             try:
-                return vclient.chat([Message("user", prompt, images=tuple(encoded))], temperature=0.1).strip()
+                out = vclient.chat([Message("user", prompt, images=tuple(encoded))], temperature=0.1).strip()
+                if out:
+                    return out
+            except LLMError as exc:
+                last_err = exc
+                continue
+        raise LLMError(f"All local vision models failed ({', '.join(candidates)}): {last_err}")
+
+    def critique_render_images(
+        self,
+        image_sources: Sequence[str],
+        task: str = "",
+        context: str = "",
+        focus: str = "",
+    ) -> str:
+        """Inspect 3D viewport renders, orthographic silhouettes, or UI captures (paths or base64)
+        using the best installed local VLM (Qwen3-VL / Qwen2.5-VL / Qwen3-Omni)."""
+        encoded: list[str] = []
+        for src in image_sources:
+            if not src:
+                continue
+            p = Path(src)
+            if len(src) < 300 and p.is_file():
+                encoded.append(base64.b64encode(p.read_bytes()).decode("ascii"))
+            else:
+                encoded.append(src)
+        if not encoded:
+            return ""
+        candidates: list[str] = []
+        if self.config.vision_model:
+            candidates.append(self.config.vision_model)
+        else:
+            try:
+                installed = self.installed_models()
+            except LLMError:
+                installed = []
+            for cand in self.VISION_CANDIDATES:
+                picked = self.pick_model([cand], installed)
+                if picked and picked not in candidates:
+                    candidates.append(picked)
+        if not candidates:
+            return ""
+        prompt = (
+            "You are a Principal 3D Technical Artist & QA Reviewer inspecting viewport/orthographic renders.\n"
+            "Evaluate strictly and concretely (bullet points, max 160 words):\n"
+            "1. Silhouette & Proportions: does the overall shape, aspect ratio, and part alignment match the brief?\n"
+            "2. Geometry & Topology Defects: any floating parts, clipping/interpenetration, missing components, or broken orientation?\n"
+            "3. Materials, Lighting & Composition: visibility, PBR contrast, ground contact (Z=0), framing.\n"
+            "4. Concrete Fixes: exact numeric adjustments (positions, scales, dimensions, material params) to fix every defect, "
+            "or write `VISUAL_OK` if the render matches the brief cleanly.\n"
+            + (f"\nTask brief: {task}" if task else "")
+            + (f"\nFocus: {focus}" if focus else "")
+            + (f"\nContext: {context[:600]}" if context else "")
+        )
+        last_err: Exception | None = None
+        v_prof = dataclasses.replace(self.profile, num_ctx=min(self.profile.num_ctx, 8192))
+        for vmodel in candidates:
+            vclient = LLMClient(self.config, v_prof, model=vmodel)
+            vclient.reasons()
+            vclient.think = False
+            try:
+                out = vclient.chat([Message("user", prompt, images=tuple(encoded))], temperature=0.1).strip()
+                if out:
+                    return out
             except LLMError as exc:
                 last_err = exc
                 continue
@@ -326,7 +395,7 @@ class LLMClient:
             opts.update(REASONING_SAMPLING, temperature=max(temperature, REASONING_SAMPLING["temperature"]))
         body = {"model": self.model, "messages": msgs, "options": opts, "stream": stream,
                 "keep_alive": self.config.keep_alive}
-        if self._reasons and self.think is not None:
+        if self.think is not None and (self._reasons or (self._reasons is None and self.reasons())):
             body["think"] = self.think
             if self.think is False:  # told not to think, the model sometimes reasons in the reply instead, without end
                 opts["num_predict"] = DIRECT_MAX_TOKENS

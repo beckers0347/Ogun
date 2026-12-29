@@ -37,10 +37,12 @@ from pathlib import Path
 
 from ogun.core.edits import EXAMPLE_PATH, Patcher, parse_blocks, unified_diff
 from ogun.core.lessons import Lesson, LessonStore, is_correction_request, wants_root_cause_fix
+from ogun.core.litellm_proxy import find_blender
 from ogun.core.llm_client import ChatModel, LLMError
+from ogun.core.model_router import detect_dcc_targets
 from ogun.core.types import CodingOutcome, Message, PatchResult
 from ogun.core.web_search import WebResult, format_results, search_web
-from ogun.core.workspace import Workspace
+from ogun.core.workspace import BINARY_ASSET_SUFFIXES, Workspace
 from ogun.reasoning.critic import DiffCritic
 from ogun.reasoning.evaluator import Candidate, CandidateEvaluator
 from ogun.reasoning.interpreter import GoalInterpreter, classify, draft_contract, wants_answer
@@ -82,6 +84,9 @@ _GD3_LINE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
     (re.compile(r"\bemit_signal\s*\("), "use `signal_name.emit(...)` instead of Godot 3 `emit_signal(...)`"),
 )
 _GODOT_TASK_HINT = re.compile(r"\b(?:godot|gdscript)\b|\.gd\b", re.I)
+_BLENDER_TASK_HINT = re.compile(r"\b(?:blender|bpy|bmesh|3d\s+(?:model|asset|scene|mesh|prop|world)|orthographic|silhouette)\b|\.blend\b", re.I)
+_BPY_IMPORT_RE = re.compile(r"^\s*(?:import|from)\s+(?:bpy|bmesh)\b", re.M)
+_TASK_COMPLETE_RE = re.compile(r"<task_complete>\s*(.*?)\s*</task_complete>", re.S | re.I)
 _REPO_HINT = re.compile(
     r"\b(this repo|this project|this codebase|the repo|the project|the codebase|our code|in this workspace|my code)\b",
     re.I,
@@ -90,6 +95,7 @@ _FOLLOWUP_PRONOUN = re.compile(r"\b(they|them|those|these|their|it|that|ones?)\b
 _PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|errors?)\b")
 SHORT_THINK_CHARS = 24_000   # about 6,000 tokens, two minutes on a mid-range card
 DEFAULT_CODING_THINK_CHARS = 24_000  # guard non-short coding attempts against runaway loops
+BLENDER_THINK_CHARS = 4_000  # concise spatial reasoning cap for procedural bpy geometry (prevents 15-min stalls)
 REVIEW_THINK_CHARS = 10_000
 CASES_MAX_CHARS = 12_000
 CLOSING_MAX_CHARS = 4_000
@@ -178,7 +184,9 @@ class LoopConfig:
     requirement_check: bool = False  # review a passing change against the task's sentences (CLI and app turn it on)
     keep_best_new_program: bool = True  # a new program that never fully passed: keep its best attempt, marked unverified
     keep_best_min_pass: float = 0.5     # ...but only if it passed at least this share of Ogun's tests
-    max_tool_rounds: int = 5
+    max_tool_rounds: int = 25           # supports multi-step MCP / DCC (Blender, UE5, Godot, Cascadeur) loops
+    allow_tool_only: bool = True        # allow pure MCP/DCC tasks to succeed without file diffs
+    enable_dcc_tools: bool = True       # expose built-in headless Blender, render inspection, and shell tools
     repo_map_tokens: int = 500
     web_search: bool = True         # ground general (non-workspace) Q&A in live web search results
 
@@ -258,6 +266,7 @@ class _Stage:
     verdicts: dict[str, bool] = field(default_factory=dict)  # Ogun-written test name -> judged correct
     requirements_checked: bool = False
     adversarial_checked: bool = False
+    mcp_tools_ran: bool = False
     fallback_reason: str = ""
     planned: str = ""        # FIX lines from that inspection
     inspected: bool = False  # the files were checked against their own docstrings before editing
@@ -317,15 +326,19 @@ class CodingLoop:
         except ValueError:
             return False
 
+    def _safe_text_exists(self, rel: str) -> bool:
+        """True only for existing non-binary workspace files safe to load into LLM text context."""
+        return Path(rel).suffix.lower() not in BINARY_ASSET_SUFFIXES and self._safe_exists(rel)
+
     # ------------------------------------------------------------------ read
     def gather_context(self, task: str, files: Sequence[str] = ()) -> tuple[dict[str, str], str]:
         index_map = self.repo.refresh()
-        chosen: list[str] = [f for f in files if self._safe_exists(f)]
-        # Paths named in the task ("edit src/app.py") are read directly.
+        chosen: list[str] = [f for f in files if self._safe_text_exists(f)]
+        # Paths named in the task ("edit src/app.py") are read directly — never binary assets (.blend/.fbx/.png).
         for token in _PATHLIKE.findall(task):
             rel = token.replace("\\", "/").rstrip(".")
             rel = rel[2:] if rel.startswith("./") else rel
-            if rel not in chosen and self._safe_exists(rel):
+            if rel not in chosen and self._safe_text_exists(rel):
                 chosen.append(rel)
         impact_lines: list[str] = []
         for ident in dict.fromkeys(_IDENT.findall(task)):
@@ -379,7 +392,7 @@ class CodingLoop:
         for rel in paths:
             if len(context) >= self.cfg.max_context_files:
                 return
-            if rel not in context and self._safe_exists(rel):
+            if rel not in context and self._safe_text_exists(rel):
                 context[rel] = self.ws.read(rel)[: self.cfg.max_file_chars]
 
     # ---------------------------------------------------------------- verify
@@ -428,6 +441,19 @@ class CodingLoop:
                                         lint_ok=False)
             else:
                 self._emit(Step.LINT, "ruff not installed: lint skipped", attempt, None)
+
+        # Static Blender 4.x / 5.x `bpy` API hygiene check (catches removed kwargs & collection errors before Blender runs)
+        bpy_failures: list[str] = []
+        bpy_failing: list[str] = []
+        for rel in py_files:
+            src = self.ws.read(rel)
+            if _BPY_IMPORT_RE.search(src):
+                probs = self._verify_blender_bpy(rel, src)
+                if probs:
+                    bpy_failing.append(rel)
+                    bpy_failures.append(f"Blender 5.x bpy issues in {rel}:\n" + "\n".join(probs))
+        if bpy_failures:
+            return VerifyReport(False, "\n\n".join(bpy_failures), bpy_failing, lint_ok=lint_ok)
 
         if self.cfg.use_typecheck and py_files:
             tc_err, tc_files = self._run_typecheck(py_files)
@@ -610,6 +636,77 @@ class CodingLoop:
                 problems.append(f"paired header {h_rel} declares replicated properties but {rel} is missing `DOREPLIFETIME` in `GetLifetimeReplicatedProps`")
             if (header_has_rep or uses_rep) and "Net/UnrealNetwork.h" not in source:
                 problems.append(f"{rel} uses Unreal replication (`DOREPLIFETIME`/`GetLifetimeReplicatedProps`) without `#include \"Net/UnrealNetwork.h\"`")
+        return problems
+
+    def _verify_blender_bpy(self, rel: str, source: str) -> list[str]:
+        """Static Blender 4.x/5.x `bpy` & `bmesh` API checks preventing common runtime/shading failures."""
+        del rel
+        problems: list[str] = []
+        src_lines = source.splitlines()
+        for lineno, line in enumerate(src_lines, 1):
+            code = line.split("#", 1)[0]
+            if not code.strip():
+                continue
+            prev = src_lines[lineno - 2].split("#", 1)[0] if lineno >= 2 else ""
+            if re.search(r"create_uvsphere\s*\([^)]*\b(?:diameter|(?<!u_)(?<!v_)segments)\s*=", code):
+                problems.append(
+                    f"line {lineno}: invalid `create_uvsphere` kwarg — Blender 5.x requires "
+                    "`bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=r)`"
+                )
+            if re.search(r"create_icosphere\s*\([^)]*\bdiameter\s*=", code):
+                problems.append(
+                    f"line {lineno}: invalid `create_icosphere` kwarg `diameter=` — use "
+                    "`bmesh.ops.create_icosphere(bm, subdivisions=2, radius=r)`"
+                )
+            if re.search(r"create_cone\s*\([^)]*\bdiameter[12]?\s*=", code):
+                problems.append(
+                    f"line {lineno}: invalid `create_cone` kwarg `diameter*=` — use "
+                    "`bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=24, radius1=r1, radius2=r2, depth=h)`"
+                )
+            if ".calc_normals(" in code or "use_auto_smooth" in code:
+                problems.append(
+                    f"line {lineno}: removed Blender 3.x mesh API (`calc_normals`/`use_auto_smooth`) — invalid in Blender 5.x"
+                )
+            if re.search(r"\.to_mesh\(\s*\)", code):
+                problems.append(
+                    f"line {lineno}: `bm.to_mesh()` requires a Mesh argument: `me = bpy.data.meshes.new(name); bm.to_mesh(me); bm.free()`"
+                )
+            if re.search(r'inputs\[[\'"](?:Subsurface|Specular|Coat|Transmission|Sheen|Emission)[\'"]\]', code):
+                if not re.search(r"in\s+\w+\.inputs", code + " " + prev):
+                    problems.append(
+                        f"line {lineno}: removed Principled BSDF socket name — use `Subsurface Weight`, "
+                        "`Specular IOR Level`, `Coat Weight`, `Transmission Weight`, `Sheen Weight`, or `Emission Color` in Blender 4.x/5.x"
+                    )
+            if ".material_slots.clear(" in code:
+                problems.append(
+                    f"line {lineno}: `obj.material_slots` has no `.clear()` method — use `obj.data.materials.clear()` instead"
+                )
+            if re.search(r"constraints\.new\s*\(\s*['\"]BONE['\"]\s*\)", code):
+                problems.append(
+                    f"line {lineno}: invalid constraint type `'BONE'` — parent to a bone via "
+                    "`obj.parent = arm_obj; obj.parent_type = 'BONE'; obj.parent_bone = bone_name` (or use `'CHILD_OF'`)"
+                )
+            if re.search(r'keyframe_insert\s*\([^)]*pose\.bones\[', code):
+                problems.append(
+                    f"line {lineno}: invalid `keyframe_insert` path on `arm_obj` — call "
+                    "`pb = arm_obj.pose.bones[name]; pb.rotation_mode = 'XYZ'; pb.keyframe_insert(data_path='rotation_euler', frame=f)` directly on the PoseBone"
+                )
+            if re.search(r'inputs\[[\'"](?:Base Color|Emission Color)[\'"]\]\.default_value\s*=\s*\(\s*[^,()]+,\s*[^,()]+,\s*[^,()]+\s*\)', code):
+                problems.append(
+                    f"line {lineno}: `Base Color` / `Emission Color` requires a 4-tuple RGBA `(r, g, b, 1.0)`, not a 3-tuple RGB"
+                )
+        if "bpy.ops.mesh.primitive_" in source and ".objects.link(" in source:
+            if "users_collection" not in source and "not in " not in source:
+                problems.append(
+                    "unsafe `col.objects.link(obj)` after `bpy.ops.mesh.primitive_*_add`: unlink from "
+                    "`list(obj.users_collection)` first and guard `if obj.name not in col.objects:` to prevent "
+                    "`RuntimeError: Object already in collection`"
+                )
+        if "bpy.data.collections.new(" in source and ".children.link(" not in source:
+            problems.append(
+                "created collection via `bpy.data.collections.new(...)` without linking it to "
+                "`bpy.context.scene.collection.children.link(col)` (causes `ViewLayer does not contain object`)"
+            )
         return problems
 
     def _verify_gdscript(self, rel: str, source: str) -> list[str]:
@@ -1088,10 +1185,11 @@ class CodingLoop:
                 break
         return "".join(parts)
 
-    # ------------------------------------------------------------ built-in explore tools
+    # ------------------------------------------------------------ built-in explore & DCC tools
     BUILTIN_TOOLS = frozenset({
         "grep_code", "read_lines", "find_references", "list_files",
         "inspect_diagnostics", "ast_search",
+        "run_blender_script", "inspect_render", "run_shell",
     })
 
     def run_builtin_tool(self, name: str, args: dict) -> tuple[bool, str]:
@@ -1175,6 +1273,61 @@ class CodingLoop:
                     if len(hits_ast) >= 50:
                         return True, "\n".join(hits_ast)
             return True, "\n".join(hits_ast) or f"No AST matches for kind='{kind}'"
+        if name == "run_blender_script":
+            blender = find_blender()
+            if not blender:
+                return False, "Blender executable not found (set OGUN_BLENDER_EXE or install Blender)."
+            timeout = float(args.get("timeout") or 120.0)
+            script_path = str(args.get("script_path") or "").replace("\\", "/").strip()
+            code = str(args.get("code") or "")
+            blend_path = str(args.get("blend_path") or "").replace("\\", "/").strip()
+            cmd = [blender, "--background", "--factory-startup", "--python-exit-code", "1"]
+            if blend_path and self._safe_exists(blend_path):
+                cmd.append(str(self.ws.resolve(blend_path)))
+            if script_path and self._safe_exists(script_path):
+                cmd.extend(["--python", str(self.ws.resolve(script_path))])
+                res = self.ws.run(cmd, timeout=timeout)
+                return res.ok, res.output[-3500:] or "(no output)"
+            if code.strip():
+                with tempfile.TemporaryDirectory(prefix="ogun-bpy-") as tmp:
+                    sp = Path(tmp) / "run_bpy.py"
+                    sp.write_text(code, encoding="utf-8")
+                    cmd.extend(["--python", str(sp)])
+                    res = self.ws.run(cmd, timeout=timeout)
+                return res.ok, res.output[-3500:] or "(no output)"
+            return False, "run_blender_script requires either 'script_path' or 'code'"
+        if name == "inspect_render":
+            raw_paths = args.get("image_paths") or args.get("paths") or []
+            if isinstance(raw_paths, str):
+                raw_paths = [raw_paths]
+            focus = str(args.get("focus") or "")
+            resolved: list[str] = []
+            for p in raw_paths:
+                rel = str(p).replace("\\", "/")
+                if self._safe_exists(rel):
+                    resolved.append(str(self.ws.resolve(rel)))
+                elif Path(p).is_file():
+                    resolved.append(str(Path(p)))
+            if not resolved:
+                return False, "inspect_render: no existing image paths found"
+            critiquer = getattr(self.llm, "critique_render_images", None)
+            if not callable(critiquer):
+                return False, "current LLM backend does not support multimodal image critique"
+            try:
+                notes = critiquer(resolved, task=focus, focus=focus)
+            except LLMError as exc:
+                return False, f"vision critique failed: {exc}"
+            return True, notes or "VISUAL_OK"
+        if name == "run_shell":
+            cmd_str = str(args.get("command") or "").strip()
+            if not cmd_str:
+                return False, "run_shell requires a non-empty 'command'"
+            timeout = min(300.0, float(args.get("timeout") or 60.0))
+            parts = split_command(cmd_str)
+            if not parts:
+                return False, "run_shell: empty command after parsing"
+            res = self.ws.run(parts, timeout=timeout)
+            return res.ok, res.output[-3500:] or f"(exit {res.returncode})"
         return False, f"unknown built-in tool: {name}"
 
     def _adversarial_challenge(self, task: str, touched: Sequence[str], attempt: int) -> str:
@@ -1326,6 +1479,8 @@ class CodingLoop:
                         rel = str(tool_args.get("path") or "").replace("\\", "/")
                         if rel and self._safe_exists(rel) and rel not in stage.context:
                             stage.context[rel] = self.ws.read(rel)[: self.cfg.max_file_chars]
+                    if ok and tool_name in ("run_blender_script", "run_shell") and stage is not None:
+                        stage.mcp_tools_ran = True
                     self._emit(Step.TOOL, f"{tool_name}: {'ok' if ok else 'error'}", attempt, ok,
                                name=tool_name, truncated=False, output=text)
                     result_parts.append(f"### {tool_name}\n{text}")
@@ -1334,10 +1489,25 @@ class CodingLoop:
                     outcomes = self.ext.run_calls(raw_call, allowed=tools)
                     for o in outcomes:
                         self.report.tools_called.append(o.name)
+                        if o.ok and stage is not None:
+                            stage.mcp_tools_ran = True
                         note = " (output truncated)" if o.truncated else ""
                         self._emit(Step.TOOL, f"{o.name}: {'ok' if o.ok else 'error'}{note}", attempt, o.ok,
                                    name=o.name, truncated=o.truncated, output=o.text)
                     result_parts.append(self.ext.results_block(outcomes))
+                    # Multimodal MCP image loop: automatically run local VLM critique on any returned render images!
+                    returned_imgs = [img for o in outcomes for img in o.images]
+                    critiquer = getattr(self.llm, "critique_render_images", None)
+                    if returned_imgs and callable(critiquer):
+                        try:
+                            visual_notes = critiquer(returned_imgs[:4], task=(stage.task if stage else ""))
+                            if visual_notes:
+                                self._emit(Step.TOOL, "vision critique of MCP render(s)", attempt, True,
+                                           name="vision_critique", output=visual_notes)
+                                result_parts.append(f"### Visual inspection of tool render\n{visual_notes}")
+                        except LLMError as exc:
+                            self._emit(Step.TOOL, f"vision critique skipped: {exc}", attempt, False,
+                                       name="vision_critique")
             rounds += 1
             self._check_cancel()
             results, _ = truncate("\n\n".join(result_parts), max(2500, int(self.budget.chars * 0.2)))
@@ -1397,6 +1567,14 @@ class CodingLoop:
                    text=reply, blocks=len(blocks), candidate=cid)
         trial = Trial(cid, reply)
         if not blocks:
+            # Allow pure MCP / DCC tool-driven workflows (Blender, UE5, Godot, Cascadeur) to finish cleanly
+            # when tools actually executed and/or the model explicitly emitted <task_complete>.
+            done_match = _TASK_COMPLETE_RE.search(reply)
+            if self.cfg.allow_tool_only and stage.mcp_tools_ran and (done_match or reply.strip()):
+                summary = done_match.group(1).strip() if done_match else reply.strip()[:400]
+                trial.report = VerifyReport(True, f"completed via MCP/DCC tools: {summary}")
+                self._emit(Step.VERIFIED, "MCP/DCC tool task completed", attempt, True, candidate=cid)
+                return trial
             # Distinguish an empty reply (thinking exhausted context budget) from prose without edit blocks.
             if not reply.strip():
                 trial.failure = (
@@ -1678,19 +1856,25 @@ class CodingLoop:
     def _tools(self, plan: ExecutionPlan | None, task: str,
                context_files: Sequence[str] = ()) -> tuple[set[str], str]:
         parts: list[str] = []
-        # Advertise built-in exploration tools whenever the workspace has unread files.
+        dcc_targets = detect_dcc_targets(task)
+        # Advertise built-in exploration & DCC tools whenever the workspace has unread files or DCC tasks are active.
         try:
             ctx_set = set(context_files)
             has_unread = any(self.ws.rel(p) not in ctx_set for p in self.ws.iter_files())
         except OSError:
             has_unread = False
-        if has_unread:
+        show_builtin = has_unread or (self.cfg.enable_dcc_tools and bool(dcc_targets))
+        if show_builtin:
             parts.append(prompts.TOOLS_NOTE + "\n" + prompts.BUILTIN_TOOLS_BLOCK)
 
         if self.ext is None:
             return set(), "\n\n".join(parts)
         selected = [e for e in (plan.required_extensions if plan else []) if e.startswith(("plugin:", "mcp:"))]
         selected += [f"{k}:{n}" for k, n in _EXT_REF.findall(task)]
+        # Auto-discover enabled MCP servers matching the prompt/DCC targets (no `mcp:<name>` prefix required).
+        for auto_ext in self.ext.auto_select_mcp_servers(task, dcc_targets):
+            if auto_ext not in selected:
+                selected.append(auto_ext)
         if not selected:
             parts.append(prompts.TOOL_REQUEST_NOTE)
             return set(), "\n\n".join(parts)
@@ -1700,7 +1884,7 @@ class CodingLoop:
         if not tools:
             parts.append(prompts.TOOL_REQUEST_NOTE)
             return set(), "\n\n".join(parts)
-        if not has_unread:
+        if not show_builtin:
             parts.append(prompts.TOOLS_NOTE)
         parts.append(prompts.TOOL_REQUEST_NOTE)
         parts.append(self.ext.tools_block(tools))
@@ -1719,6 +1903,8 @@ class CodingLoop:
             out.append(("Unreal Engine 5 C++ rules", prompts.UE5_CPP_NOTE))
         if _GODOT_TASK_HINT.search(repo_query) or self._safe_exists("project.godot") or any(f.lower().endswith(".gd") for f in target_files):
             out.append(("Godot 4 GDScript rules", prompts.GODOT4_GDSCRIPT_NOTE))
+        if _BLENDER_TASK_HINT.search(repo_query) or any(f.lower().endswith(".blend") for f in target_files):
+            out.append(("Blender 5.x bpy & 3D rules", prompts.BLENDER_BPY_NOTE))
         if plan is not None:
             out.append(("Plan", _render_plan(plan)))
         if skills:
@@ -1784,11 +1970,11 @@ class CodingLoop:
         Unlike ``gather_context`` for edits, this avoids pulling unrelated files via
         fallback ranking when the user asks a general knowledge question or follow-up.
         """
-        chosen: list[str] = [f for f in files if self._safe_exists(f)]
+        chosen: list[str] = [f for f in files if self._safe_text_exists(f)]
         for token in _PATHLIKE.findall(task):
             rel = token.replace("\\", "/").rstrip(".")
             rel = rel[2:] if rel.startswith("./") else rel
-            if rel not in chosen and self._safe_exists(rel):
+            if rel not in chosen and self._safe_text_exists(rel):
                 chosen.append(rel)
         for ident in dict.fromkeys(_IDENT.findall(task)):
             for sym in self.repo.find_symbols(ident, exact=True):
@@ -1959,7 +2145,8 @@ class CodingLoop:
     def _run_single(self, task: str, files: Sequence[str], spec: ProjectSpecification | None, skills: list,
                     history: list[str]) -> CodingOutcome:
         short = self.cfg.second_look and prompts.is_short_request(task)
-        self._think_limit = SHORT_THINK_CHARS if short else 0
+        is_blender = bool(_BLENDER_TASK_HINT.search(task))
+        self._think_limit = BLENDER_THINK_CHARS if is_blender else (SHORT_THINK_CHARS if short else 0)
         context, impacts = self.gather_context(task, files)
         self._emit(Step.SCAN, f"read {len(context)} file(s): {', '.join(context) or '(none)'}",
                    files=list(context), impacts=impacts)
@@ -1976,7 +2163,8 @@ class CodingLoop:
                        planned="\n".join(_marked_lines(findings[0][1], "FIX")) if findings else "",
                        guidance=findings + self._guidance(plan, skills, tools_text, task))
         self._originals = {p: self.ws.read(p) for p in context if self._safe_exists(p)}
-        result = self._run_stage(stage, spec)
+        with self._without_thinking() if is_blender else nullcontext():
+            result = self._run_stage(stage, spec)
         history += [f"attempt {i}" for i in range(1, result.attempts + 1)]
         history.append("verified" if result.success else "failed")
         if not result.success and self.cfg.rollback_on_failure:

@@ -77,9 +77,15 @@ def _unexample(path: str) -> str:
 
 
 def _is_sentence(path: str) -> bool:
-    """True when the line above a block is the model talking ("So I need to handle empty ids.") and not a file name."""
+    """True when the line above a block is the model talking ("- Verify output.blend") and not a file name."""
     line = path.strip()
-    return len(line.split()) >= 4 and not re.search(r"\.[A-Za-z0-9]{1,8}$", line)
+    if line.startswith(("- ", "* ", "• ")) or re.match(r"^\d+\.\s+", line):
+        return True
+    if any(ch in line for ch in '<>"|?*:'):
+        return True
+    return len(line.split()) >= 4 and (
+        not re.search(r"\.[A-Za-z0-9]{1,8}$", line) or len(line) > 50 or bool(re.search(r"[,;:()]", line))
+    )
 
 
 def clean_section(text: str) -> str:
@@ -199,8 +205,15 @@ class Patcher:
         self.ws = workspace
 
     def snapshot(self, paths: list[str]) -> dict[str, str | None]:
-        return {p: (self.ws.read(p) if self.ws.exists(p) else None) for p in paths
-                if p.strip() and not self._is_dir(p)}
+        out: dict[str, str | None] = {}
+        for p in paths:
+            if not p.strip() or _is_sentence(p) or self._is_dir(p):
+                continue
+            try:
+                out[p] = self.ws.read(p) if self.ws.exists(p) else None
+            except OSError:
+                continue
+        return out
 
     def _is_dir(self, path: str) -> bool:
         try:
@@ -210,12 +223,17 @@ class Patcher:
 
     def restore(self, snap: dict[str, str | None]) -> None:
         for rel, text in snap.items():
-            path = self.ws.resolve(rel)
-            if text is None:
-                path.unlink(missing_ok=True)
-                self._prune_empty_dirs(path.parent)
-            else:
-                self.ws.write(rel, text)
+            if not rel.strip() or _is_sentence(rel):
+                continue
+            try:
+                path = self.ws.resolve(rel)
+                if text is None:
+                    path.unlink(missing_ok=True)
+                    self._prune_empty_dirs(path.parent)
+                else:
+                    self.ws.write(rel, text)
+            except OSError:
+                continue
 
     def _prune_empty_dirs(self, folder) -> None:
         """Remove folders a rolled-back new file created, up to the workspace root."""

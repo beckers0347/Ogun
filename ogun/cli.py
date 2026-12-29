@@ -231,12 +231,46 @@ def _build_tool(args: argparse.Namespace, cfg: OgunConfig) -> int:
 def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     from ogun.coding.extensions_bridge import OGUN_ROOT, ExtensionBridge
     from ogun.coding.loop import CodingLoop, LoopConfig
+    from ogun.core.model_router import select_model_for_task
     from ogun.reasoning.evaluator import default_n
 
-    client = LLMClient(cfg, hardware.probe(), model=args.model or cfg.architect_model)
+    hw_prof = hardware.probe()
+    ws = Workspace(args.repo)
+    workspace_hints: list[str] = []
+    if (ws.root / "project.godot").exists():
+        workspace_hints.append("godot")
+    if any(ws.root.glob("*.uproject")):
+        workspace_hints.append("unreal")
+    if any(ws.root.glob("*.blend")):
+        workspace_hints.append("blender")
+
+    selected_model = args.model or cfg.architect_model
+    route_note = ""
+    if not selected_model and args.task:
+        probe_client = LLMClient(cfg, hw_prof)
+        list_fn = getattr(probe_client, "installed_models", None)
+        try:
+            installed = list_fn() if callable(list_fn) else []
+        except LLMError:
+            installed = []
+        sel = select_model_for_task(
+            args.task,
+            installed,
+            hw_prof,
+            mode="coding",
+            scope=args.scope,
+            has_images=bool(getattr(args, "images", None)),
+            workspace_hints=workspace_hints,
+            override=cfg.model_override,
+        )
+        selected_model = sel.model
+        if sel.vision_model and not cfg.vision_model:
+            cfg.vision_model = sel.vision_model
+        route_note = f" | route {sel.route} ({sel.reason})" + (f" | vision {sel.vision_model}" if sel.vision_model else "")
+
+    client = LLMClient(cfg, hw_prof, model=selected_model)
     prof = client.fit_context()
     worker = LLMClient(cfg, prof, model=cfg.worker_model) if cfg.worker_model else None
-    ws = Workspace(args.repo)
     loop = CodingLoop(
         client, ws,
         LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd, requirement_check=client.reasons(),
@@ -248,7 +282,7 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
         extensions=None if args.no_extensions else ExtensionBridge.from_root(OGUN_ROOT, ws),
         worker_llm=worker,
     )
-    print(f"[ogun] tier {prof.tier} | model {client.model} | ctx {prof.num_ctx} | threads {prof.num_thread} "
+    print(f"[ogun] tier {prof.tier} | model {client.model}{route_note} | ctx {prof.num_ctx} | threads {prof.num_thread} "
           f"| candidates {loop.cfg.candidates}", file=sys.stderr)
     if client.ctx_note:
         print(f"[ogun] {client.ctx_note}", file=sys.stderr)

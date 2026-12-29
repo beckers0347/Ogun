@@ -79,6 +79,21 @@ GODOT4_GDSCRIPT_NOTE = """Follow Godot 4 GDScript rules strictly:
 - Add explicit static type annotations on parameters, member variables, and return types (`-> void`, `: float`, `: Dictionary`).
 - For crash-safe save files, write to a `.tmp` file first, close/flush it, back up corrupt saves (`.bak`), and atomically swap via `DirAccess.rename_absolute(...)`."""
 
+BLENDER_BPY_NOTE = """Follow Blender 4.x / 5.x headless `bpy` & 3D technical art rules strictly:
+- Coordinate system (CRITICAL): Blender is **Z-UP** (`X` = width left/right, `Y` = depth front/back, `Z` = vertical height UP). Never swap `Y` and `Z`!
+- Clear the default scene cleanly (`bpy.ops.wm.read_factory_settings(use_empty=True)`) before building from scratch.
+- Build semantic object hierarchies inside a named Collection and ALWAYS link every new collection to the scene immediately (`col = bpy.data.collections.new(name); bpy.context.scene.collection.children.link(col)`), and link every object into `col` BEFORE setting `bpy.context.view_layer.objects.active = obj` or calling `mode_set(...)` (otherwise Blender raises `RuntimeError: ViewLayer does not contain object`). When moving an object created via `bpy.ops.mesh.primitive_*_add(...)` into a collection, ALWAYS unlink first and guard membership:
+  `for c in list(obj.users_collection): c.objects.unlink(obj)` then `if obj.name not in col.objects: col.objects.link(obj)`.
+- Exact Blender 5.x `bmesh.ops` signatures (NEVER use old `diameter=` / `diameter1=` / `segments=` on uvsphere, and NEVER hand-code raw vertex/face tables):
+  - Box of exact full meters `(wx, dy, hz)`: `bmesh.ops.create_cube(bm, size=1.0, matrix=Matrix.Diagonal((wx, dy, hz, 1.0)))` (note: `size=1.0` so extents equal `(wx, dy, hz)` exactly, NOT 2x!).
+  - Cylinder / frustum / square pyramid: `bmesh.ops.create_cone(bm, cap_ends=True, cap_tris=False, segments=24, radius1=r1, radius2=r2, depth=h)`. For a 4-sided square pyramid of base span `S` along X & Y, use `segments=4, radius1=S / math.sqrt(2)` and rotate `math.pi / 4` around `Z`.
+  - UV sphere: `bmesh.ops.create_uvsphere(bm, u_segments=24, v_segments=16, radius=r)`.
+  - Icosphere: `bmesh.ops.create_icosphere(bm, subdivisions=2, radius=r)`.
+  - Always call `bmesh.ops.recalc_face_normals(bm, faces=bm.faces)`.
+- Hard-surface shading & armatures: keep faceted/boxy hard-surface meshes **FLAT-SHADED** (no black shading streaks!). For smooth curved meshes (cylinders/spheres/tori), set `me.polygons.foreach_set("use_smooth", [True] * len(me.polygons))` directly on mesh data instead of `bpy.ops.object.shade_smooth()`. For Armatures, link the armature object to `col` BEFORE `bpy.context.view_layer.objects.active = arm_obj; bpy.ops.object.mode_set(mode='EDIT')`, give every `edit_bone` non-zero `(head, tail)`, return to `'OBJECT'` mode, attach rigid mechanical parts to bones via `obj.parent = arm_obj; obj.parent_type = 'BONE'; obj.parent_bone = bone_name` (NEVER `constraints.new('BONE')`), and insert keyframes directly on the PoseBone: `pb = arm_obj.pose.bones[name]; pb.rotation_mode = 'XYZ'; pb.keyframe_insert(data_path='rotation_euler', frame=f)` (NEVER call `arm_obj.keyframe_insert('pose.bones[...]')`).
+- Blender 4.x / 5.x API compatibility: NEVER call removed APIs (`mesh.calc_normals()`, `use_auto_smooth`, `obj.material_slots.clear()` — use `obj.data.materials.clear()`, or old Principled BSDF `"Subsurface"`, `"Specular"`, `"Coat"`, `"Transmission"`, `"Sheen"`, `"Emission"` socket names — use `"Base Color"`, `"Metallic"`, `"Roughness"`, `"IOR"`, `"Alpha"`, `"Transmission Weight"`, `"Emission Color"`, `"Emission Strength"`, `"Specular IOR Level"`, `"Coat Weight"`). Always assign **4-element RGBA tuples `(r, g, b, 1.0)`** (never 3-tuples!) to `"Base Color"` and `"Emission Color"`. Always enable `mat.use_nodes = True`. When a task requests multiple deliverables (e.g., UE5 `.h`/`.cpp` + `build_scene.py`), emit SEARCH/REPLACE blocks for ALL requested files in one reply.
+- Exact grounding & dimension verification: before saving, call `bpy.context.view_layer.update()`, compute the exact world-space bounding box across all mesh objects (`[obj.matrix_world @ Vector(c) for c in obj.bound_box]`), translate every top-level object (`obj.parent is None`, including `ARMATURE` roots and root meshes) in Z by `-min_z` so the asset rests strictly on `Z = 0.0`, verify total `(width_X, depth_Y, height_Z)` matches the requested meters, and save with `bpy.ops.wm.save_as_mainfile(filepath=...)`."""
+
 TESTABILITY_NOTE = r"""## New program checklist
 Ogun writes and runs tests for a new program after you write it.
 - Put the logic in functions that take arguments and return results; keep sys.argv handling and printing
@@ -324,23 +339,28 @@ REPAIR_INSTRUCTIONS = (
 )
 
 TOOL_FOLLOWUP = (
-    "The tool results you asked for are under '## Tool results'. Use them to emit SEARCH/REPLACE blocks "
-    "(or call another tool only if an additional unread file is still required). Do not call the same tool again."
+    "The tool results you asked for are under '## Tool results'. Continue calling tools if more MCP/DCC steps "
+    "or visual checks are needed, emit SEARCH/REPLACE blocks for any workspace file edits, OR if the task was "
+    "completed purely via MCP/DCC tools with no file edits required, finish with "
+    "<task_complete>concise summary of what was built and verified</task_complete>."
 )
 
 TOOLS_NOTE = (
-    "Tools are listed under '## Tools'. To use one, reply with only <tool_call>{\"name\": ..., \"arguments\": "
-    "{...}}</tool_call> lines; you will get the results in a new message."
+    "Tools are listed under '## Tools'. To use one, reply with <tool_call>{\"name\": ..., \"arguments\": "
+    "{...}}</tool_call> lines; you will get the results (including visual critiques of rendered images) in a new message."
 )
 
 BUILTIN_TOOLS_BLOCK = (
-    "Built-in read-only workspace tools (use ONLY if you need files or symbols not already shown under ## Files):\n"
+    "Built-in workspace & DCC tools:\n"
     "- grep_code(pattern: string, suffix?: string): regex search across workspace files.\n"
     "- read_lines(path: string, start?: int, end?: int): read line-numbered lines of a workspace file.\n"
     "- find_references(symbol: string): find definitions, call sites, and importers of a symbol.\n"
     "- list_files(prefix?: string): list workspace file paths.\n"
     "- inspect_diagnostics(path: string): run lint/typecheck diagnostics on a Python file.\n"
-    "- ast_search(kind: 'function'|'class'|'async_function'|'decorator', name?: string): search Python AST."
+    "- ast_search(kind: 'function'|'class'|'async_function'|'decorator', name?: string): search Python AST.\n"
+    "- run_blender_script(script_path?: string, code?: string, blend_path?: string, timeout?: int): run headless Blender (`bpy`) and return output + mesh integrity report.\n"
+    "- inspect_render(image_paths: list[string], focus?: string): inspect rendered viewport/orthographic PNGs via Ogun's local Vision model (Qwen3-VL / Qwen2.5-VL).\n"
+    "- run_shell(command: string, timeout?: int): run a workspace build/check command (e.g. pytest, godot --headless, UBT)."
 )
 
 TOOL_REQUEST_NOTE = (

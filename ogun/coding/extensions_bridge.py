@@ -22,7 +22,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from ogun.core.mcp import MCPError, MCPRegistry, result_text
+from ogun.core.mcp import MCPError, MCPRegistry, result_images, result_text
 from ogun.core.plugins import PluginError, PluginRegistry
 from ogun.core.skills import Skill, SkillError, SkillRegistry
 from ogun.core.workspace import Workspace
@@ -67,6 +67,7 @@ class ToolOutcome:
     ok: bool
     text: str
     truncated: bool = False
+    images: tuple[str, ...] = ()
 
 
 def parse_tool_calls(reply: str) -> list[tuple[str, dict[str, Any]]]:
@@ -116,7 +117,7 @@ def _name_tokens(name: str) -> set[str]:
 class ExtensionBridge:
     def __init__(self, mcp: MCPRegistry | None = None, plugins: PluginRegistry | None = None,
                  skills: SkillRegistry | None = None, max_output_chars: int = DEFAULT_MAX_OUTPUT,
-                 max_calls_per_turn: int = 4):
+                 max_calls_per_turn: int = 8):
         self.mcp, self.plugins, self.skills = mcp, plugins, skills
         self.max_output_chars = max_output_chars
         self.max_calls_per_turn = max_calls_per_turn
@@ -268,9 +269,26 @@ class ExtensionBridge:
             lines.append(f"- {t.name}({args}): {t.description}")
         return truncate("\n".join(lines), limit)[0]
 
+    def auto_select_mcp_servers(self, task: str, dcc_targets: tuple[str, ...] = ()) -> list[str]:
+        """Auto-discover enabled MCP servers relevant to ``task`` or ``dcc_targets`` without needing `mcp:<name>`."""
+        if self.mcp is None:
+            return []
+        enabled = self.mcp.enabled()
+        if not enabled:
+            return []
+        low = (task or "").lower()
+        selected: list[str] = []
+        target_tokens = set(dcc_targets)
+        for name in enabled:
+            tokens = _name_tokens(name)
+            if (tokens & target_tokens) or any(len(tok) >= 3 and tok in low for tok in tokens):
+                selected.append(f"mcp:{name}")
+        return selected
+
     def invoke(self, name: str, arguments: dict[str, Any] | None = None, allowed: set[str] | None = None) -> ToolOutcome:
         if allowed is not None and name not in allowed:
             return ToolOutcome(name, False, f"tool '{name}' was not offered for this task")
+        imgs: tuple[str, ...] = ()
         try:
             if name.startswith("plugin__") and self.plugins is not None:
                 res = self.plugins.call_qualified(name, arguments)
@@ -278,12 +296,13 @@ class ExtensionBridge:
             elif name.startswith("mcp__") and self.mcp is not None:
                 result = self.mcp.call_qualified(name, arguments)
                 text, ok = result_text(result) or json.dumps(result)[:2000], not result.get("isError", False)
+                imgs = result_images(result)
             else:
                 return ToolOutcome(name, False, f"unknown tool '{name}'")
         except (MCPError, PluginError) as exc:
             text, ok = f"error: {exc}", False
         clipped, cut = truncate(text, self.max_output_chars)
-        return ToolOutcome(name, ok, clipped, cut)
+        return ToolOutcome(name, ok, clipped, cut, images=imgs)
 
     def run_calls(self, reply: str, allowed: set[str] | None = None) -> list[ToolOutcome]:
         outcomes = []

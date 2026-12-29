@@ -33,6 +33,8 @@ class OgunConfig:
     vision_model: str | None = None      # optional multimodal model for UI screenshots / mockups
     omni_model: str | None = None        # optional Qwen3-Omni / Qwen2.5-Omni model name
     omni_url: str | None = None          # optional OpenAI-compatible Omni server URL (e.g. vllm-omni :8091/v1)
+    litellm_url: str | None = None       # optional LiteLLM Proxy base URL (e.g. http://127.0.0.1:4000/v1)
+    comfyui_url: str = "http://127.0.0.1:8188"
     num_ctx_override: int | None = None
     request_timeout_s: float = 3600.0
     keep_alive: str = "60m"
@@ -53,6 +55,8 @@ class OgunConfig:
             vision_model=os.environ.get("OGUN_VISION_MODEL") or None,
             omni_model=os.environ.get("OGUN_OMNI_MODEL") or None,
             omni_url=os.environ.get("OGUN_OMNI_URL") or None,
+            litellm_url=os.environ.get("OGUN_LITELLM_URL") or None,
+            comfyui_url=_env("OGUN_COMFYUI_URL", "http://127.0.0.1:8188"),
             num_ctx_override=int(ctx) if ctx else None,
             request_timeout_s=float(_env("OGUN_TIMEOUT", "3600")),
             keep_alive=_env("OGUN_KEEP_ALIVE", "60m"),

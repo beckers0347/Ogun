@@ -430,6 +430,15 @@ def result_text(result: dict[str, Any]) -> str:
     return "\n".join(parts)
 
 
+def result_images(result: dict[str, Any]) -> tuple[str, ...]:
+    """Extract base64 image payloads from MCP `image` content blocks."""
+    imgs: list[str] = []
+    for c in result.get("content", []):
+        if c.get("type") == "image" and isinstance(c.get("data"), str) and c["data"].strip():
+            imgs.append(c["data"].strip())
+    return tuple(imgs)
+
+
 class MCPRegistry:
     def __init__(self, specs: dict[str, ServerSpec] | None = None):
         self.clients: dict[str, MCPClient] = {n: MCPClient(s) for n, s in (specs or {}).items()}

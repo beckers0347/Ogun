@@ -5,3 +5,7 @@ results_v3/
 prompt_tests_*.json
 coding_results_*/
 coding_5tasks_*.json
+blender_refs/
+blender_results_*/
+dcc_5prompts_*.json
+_dcc5_sheets/

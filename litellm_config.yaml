@@ -1,0 +1,72 @@
+{
+  "model_list": [
+    {
+      "model_name": "ogun-architect",
+      "litellm_params": {
+        "model": "ollama_chat/qwen3.6:35b-a3b-coding",
+        "api_base": "http://127.0.0.1:11434"
+      }
+    },
+    {
+      "model_name": "ogun-coder-fast",
+      "litellm_params": {
+        "model": "ollama_chat/qwen2.5-coder:14b",
+        "api_base": "http://127.0.0.1:11434"
+      }
+    },
+    {
+      "model_name": "ogun-vision-v3",
+      "litellm_params": {
+        "model": "ollama_chat/qwen3-vl:8b",
+        "api_base": "http://127.0.0.1:11434"
+      }
+    },
+    {
+      "model_name": "ogun-vision-v25",
+      "litellm_params": {
+        "model": "ollama_chat/qwen2.5vl:7b",
+        "api_base": "http://127.0.0.1:11434"
+      }
+    },
+    {
+      "model_name": "ogun-omni-instruct",
+      "litellm_params": {
+        "model": "openai/Qwen/Qwen3-Omni-30B-A3B-Instruct",
+        "api_base": "http://127.0.0.1:8091/v1",
+        "api_key": "local"
+      }
+    },
+    {
+      "model_name": "ogun-omni-thinking",
+      "litellm_params": {
+        "model": "openai/Qwen/Qwen3-Omni-30B-A3B-Thinking",
+        "api_base": "http://127.0.0.1:8091/v1",
+        "api_key": "local"
+      }
+    }
+  ],
+  "router_settings": {
+    "routing_strategy": "simple-shuffle",
+    "num_retries": 2,
+    "timeout": 300,
+    "fallbacks": [
+      {
+        "ogun-omni-thinking": [
+          "ogun-vision-v3",
+          "ogun-architect"
+        ]
+      },
+      {
+        "ogun-omni-instruct": [
+          "ogun-vision-v3",
+          "ogun-vision-v25"
+        ]
+      },
+      {
+        "ogun-vision-v3": [
+          "ogun-vision-v25"
+        ]
+      }
+    ]
+  }
+}

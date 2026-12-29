@@ -84,6 +84,8 @@ def _auto_select_model(
     *,
     scope: str = "auto",
     explicit: str | None = None,
+    has_images: bool = False,
+    workspace_hints: list[str] | tuple[str, ...] = (),
 ) -> tuple[str, str, str]:
     """Return ``(model, route, reason)`` using task-aware routing when ``explicit`` is unset."""
     if explicit and explicit.strip():
@@ -99,8 +101,12 @@ def _auto_select_model(
         prof,
         mode="coding",
         scope=scope,
+        has_images=has_images,
+        workspace_hints=workspace_hints,
         override=cfg.model_override,
     )
+    if sel.vision_model and not cfg.vision_model:
+        cfg.vision_model = sel.vision_model
     return sel.model, sel.route, sel.reason
 
 

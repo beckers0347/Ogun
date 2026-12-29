@@ -19,6 +19,16 @@ DEFAULT_EXCLUDES = frozenset(
      "Binaries", "Intermediate", "Saved", "DerivedDataCache", ".godot", ".import", ".mono"}
 )
 
+# Binary & 3D/media asset extensions never read as text source files when scanning a workspace.
+BINARY_ASSET_SUFFIXES = frozenset({
+    ".blend", ".blend1", ".blend2", ".fbx", ".glb", ".gltf", ".obj", ".mtl", ".stl", ".ply", ".dae", ".abc", ".usdc", ".usd",
+    ".uasset", ".umap", ".ubulk", ".uexp", ".pak", ".casc",
+    ".png", ".jpg", ".jpeg", ".webp", ".gif", ".bmp", ".tga", ".exr", ".hdr", ".dds", ".ico", ".psd",
+    ".wav", ".mp3", ".ogg", ".flac", ".mp4", ".mov", ".webm", ".mkv",
+    ".zip", ".tar", ".gz", ".7z", ".rar", ".gguf", ".safetensors", ".pt", ".pth", ".onnx", ".bin",
+    ".exe", ".dll", ".so", ".dylib", ".pdb", ".lib", ".a", ".o", ".pyc", ".pyd", ".woff", ".woff2", ".ttf", ".otf",
+})
+
 
 class WorkspaceError(ValueError):
     pass
@@ -57,7 +67,11 @@ class Workspace:
         for dirpath, dirnames, filenames in os.walk(self.root):
             dirnames[:] = [d for d in dirnames if d not in self.excludes and not d.endswith(".egg-info")]
             for name in filenames:
-                if suffixes is None or name.endswith(tuple(suffixes)):
+                if suffixes is None:
+                    if Path(name).suffix.lower() in BINARY_ASSET_SUFFIXES:
+                        continue
+                    yield Path(dirpath) / name
+                elif name.endswith(tuple(suffixes)):
                     yield Path(dirpath) / name
 
     def search(self, pattern: str, suffixes: Sequence[str] | None = None, max_hits: int = 200) -> list[tuple[str, int, str]]:
