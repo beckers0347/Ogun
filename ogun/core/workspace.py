@@ -13,7 +13,10 @@ from .types import CommandResult
 
 DEFAULT_EXCLUDES = frozenset(
     {".git", ".hg", ".svn", "venv", ".venv", "env", "node_modules", "__pycache__",
-     "dist", "build", ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".idea", ".vscode"}
+     "dist", "build", "target", "obj", ".next", ".nuxt", "coverage",
+     ".mypy_cache", ".pytest_cache", ".ruff_cache", ".tox", ".idea", ".vscode", ".vs",
+     # Unreal Engine & Godot generated/cache directories (prevent multi-GB scans)
+     "Binaries", "Intermediate", "Saved", "DerivedDataCache", ".godot", ".import", ".mono"}
 )
 
 

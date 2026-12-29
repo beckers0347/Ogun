@@ -58,10 +58,28 @@ Use real paths (not path/to/). If a file you need is not shown, create it; do no
 
 TASK_INSTRUCTIONS = (
     "Read the context, plan briefly, then emit SEARCH/REPLACE blocks that complete the task. "
-    "Callers listed in the context must keep working."
+    "Callers listed in the context must keep working. "
+    "When adding or updating parsing, import, or validation methods (e.g. `import_json`, `load`, `parse`), "
+    "validate input strictly and raise `ValueError` on malformed/corrupt data without mutating existing state. "
+    "For state-transition methods like `undo()`/`redo()` that may be no-ops when a stack is empty, return `bool` "
+    "indicating whether a transition occurred."
 )
 
-TESTABILITY_NOTE = """## New program checklist
+UE5_CPP_NOTE = """Follow Unreal Engine 5 C++ & UHT rules strictly:
+- Put `#pragma once` at the top of every header, and keep `<HeaderName>.generated.h` as the VERY LAST `#include` in the header.
+- Every `UCLASS(...)` / `USTRUCT(...)` must contain `GENERATED_BODY()`.
+- Any `UPROPERTY(Replicated)` or `UPROPERTY(ReplicatedUsing=OnRep_X)` requires:
+  1. `UFUNCTION() void OnRep_X();` and `virtual void GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLifetimeProps) const override;` in the `.h` file.
+  2. `#include "Net/UnrealNetwork.h"` and `DOREPLIFETIME(ClassName, PropName);` inside `GetLifetimeReplicatedProps` in the `.cpp` file.
+- Always call `Super::TickComponent(...)` / `Super::BeginPlay()` when overriding lifecycle methods. Use `FMath::Clamp` and `FMath::FInterpTo` (or spring damping) for gameplay values, and leave no `TODO` stubs."""
+
+GODOT4_GDSCRIPT_NOTE = """Follow Godot 4 GDScript rules strictly:
+- Use ONLY Godot 4 syntax: `@export`, `@onready var`, `await`, and `signal_name.emit(...)`.
+- NEVER use Godot 3 legacy syntax (`export(...)`, `onready var`, `yield(...)`, or `emit_signal(...)`).
+- Add explicit static type annotations on parameters, member variables, and return types (`-> void`, `: float`, `: Dictionary`).
+- For crash-safe save files, write to a `.tmp` file first, close/flush it, back up corrupt saves (`.bak`), and atomically swap via `DirAccess.rename_absolute(...)`."""
+
+TESTABILITY_NOTE = r"""## New program checklist
 Ogun writes and runs tests for a new program after you write it.
 - Put the logic in functions that take arguments and return results; keep sys.argv handling and printing
   under `if __name__ == "__main__":`. Read input from the command line, not input().
@@ -76,6 +94,12 @@ Ogun writes and runs tests for a new program after you write it.
   (e.g., date/cron searches must skip non-matching months/days and handle multi-year gaps like Feb 29 leap years).
   For operations that can fail (validation, cycle detection, conflicts), validate BEFORE mutating state or roll
   back atomically so failed calls never corrupt existing state.
+- Python regex & CLI safety: never place raw backslash regex classes like `r"\d"` in `re.sub()` replacement strings
+  (Python 3.12 raises `re.error: bad escape \d`; use `"\\d"` or a lambda/dict instead). For CLI trackers/lists with
+  item IDs (`done <id>`, `delete <id>`), use sequential 1-based integer IDs starting at 1 unless UUIDs are explicitly
+  requested. When a CLI has filter flags (`--status`, `--since`, `--filter`), apply filters BEFORE computing summary
+  totals/counts. Test every documented CLI flag (`--status 5xx`, `--raw`, `--json`, `--unused`, corrupt files,
+  missing files) via `subprocess.run`.
 - Before you reply, run each of the task's own examples and tricky boundary cases through your code in your head
   and check the exact result."""
 
@@ -88,13 +112,21 @@ SHORT_EDIT_NOTE = """This request is short, so work out what the person means be
   empty, malformed, partial and oddly encoded input safe. One bad row or record never stops the rest: skip it, name
   its line on stderr, and still give the result for all the good ones. End with an error message only when nothing
   can be read at all. Leave the output for valid input exactly as it was. No tracebacks.
-- Something is slow: fix the algorithm, not the details, in every function that repeats work. Results, their order and
-  which match wins stay the same: a search loop that stops at the first match returns the FIRST of repeated keys, but
-  {r["id"]: r for r in rows} keeps the LAST, so fill the dict with setdefault. No `in` tests on a growing list.
+- Something is slow: fix the algorithm, not the details, in every function that repeats work. When a caller loops
+  over N items and calls a linear helper like `find_user(users, id)` inside the loop, optimizing inside `find_user`
+  alone is STILL O(N²)—build a lookup dict once BEFORE the loop (filling with `setdefault` so the FIRST duplicate
+  wins!) while keeping the helper function working for direct callers. Results, their order and which match wins
+  stay the same. No `in` tests on a growing list (use a companion `set`).
 - A new feature: make it feel built in. Follow the program's own command style, numbering, messages and error
   handling, take arguments the way its other commands do (if one joins all its words, so does the new one), match
   text without caring about upper or lower case, and add it to the usage text. Leave the other functions alone.
 - Never let unreadable saved data count as empty: the next save would wipe it. Stop with a clear message instead.
+- Leases, timeouts, retries and locks: enforce expiry/reclamation inside the primary `claim()`/`acquire()`/`get()`
+  method itself (never only in an optional helper or external worker loop), scanning all active/in-flight records
+  even if they were removed from the ready queue, and enforce `max_attempts`/dead-letter limits on both failed
+  and expired items. Guard shared mutable state with a lock when called concurrently. For optional numeric fields
+  (`float | None`, `int | None`, timestamps like `claimed_at`), ALWAYS test `is not None` (never truthiness `if x:`,
+  because `0` and `0.0` are valid values).
 - A cleanup: remove dead code, unused imports and repetition, and use clear names inside functions. Behaviour stays
   identical, including return values for odd input. Never rename public functions or their parameters, or reorder them.
 - Add nothing they did not ask for. If the words could mean two things, pick the likelier one and say so in the plan."""
@@ -109,7 +141,8 @@ MATCH: yes, or NO and the concrete input that shows the difference
 If the program reads files people made, check each of these: no such file, an empty file, a header without rows, a
 row with missing cells, other column names, a BOM (Excel writes one, so use utf-8-sig) and text that is not UTF-8.
 Also check: default arguments shared between calls, the order of steps, who wins when keys repeat, work repeated inside
-loops, and any input that ends in a traceback.
+loops, container/state-machine invariants (e.g. if an item is removed from a pending queue when marked in-flight/running,
+expiry/recovery must scan the full master dict/store, not the pending queue), and any input that ends in a traceback.
 End with everything that has to change for their request, one line each, most important first:
 FIX: <function>: <what is wrong or missing, with a concrete input> -> <what it should do>
 If their words say it crashes, breaks, fails or gives an error, they do not know which input does it: every input above
@@ -131,16 +164,14 @@ Cover: the order of results (input order is not sorted order), what is returned 
 (None is not []), what happens to records with missing fields or odd values (a crash stays a crash), limits such as
 x=0, which duplicate wins, exact output text and format, and public names and parameters.
 Then list what can be tidied without any change in results, one line each:
-TIDY: <function>: <dead or commented-out code, unused imports, repeated blocks, unclear local names, index loops>
+TIDY: <function or module>: <dead or commented-out code, unused imports, unreferenced dead module constants like UNUSED/DEBUG_FLAG, repeated blocks, unclear local names, index loops>
 Never suggest fixing, validating, sorting or skipping anything: that changes behaviour."""
 
-CLEANUP_INSPECTION_NOTE = """You inspected the files first. This is a cleanup: make every TIDY change and keep every KEEP
-line exactly true, even where the old behaviour looks like a bug.
+CLEANUP_INSPECTION_NOTE = """You inspected the files first. This is a cleanup: make every TIDY change (including removing EVERY unused import, commented-out dead code, and unreferenced dead module constant) and keep every KEEP line exactly true, even where the old behaviour looks like a bug.
 """
 
 SHORT_CLEANUP_NOTE = """This request is a cleanup of code that works.
-- Remove dead and commented-out code and unused imports, merge repeated blocks into one helper or one loop, loop over
-  items instead of indexes, and give local variables clear names.
+- Remove ALL dead and commented-out code, unused imports, and unreferenced dead module-level constants/flags (unless another file in the repo imports them); merge repeated blocks into one helper or one loop, loop over items instead of indexes, and give local variables clear names.
 - Behaviour stays identical for every input, including odd ones: the same results in the same order, None stays None,
   an error stays the same error, and a record with missing fields fails the way it did. Do not add sorting,
   validation, skipping or new error handling, even where the old behaviour looks like a bug.
@@ -164,8 +195,7 @@ in the plan.
   and follow the system's light or dark theme.
 - Make it look designed: a tinted page background with the content on one card, generous spacing, one accent colour,
   a clear type scale, visible hover and keyboard focus, and quiet secondary buttons. Keep text contrast high.
-- Text typed by the user goes into the page with textContent, never innerHTML. Reading saved data must survive
-  missing or corrupt storage. Anything secret or random uses crypto.getRandomValues, not Math.random."""
+- Text typed by the user goes into the page with textContent, never innerHTML (do not use `.innerHTML` anywhere—build DOM nodes with `document.createElement` + `textContent`). Reading saved data must survive missing or corrupt storage. Anything secret or random uses `crypto.getRandomValues`, never `Math.random`. For password managers or secret vaults, encrypt stored data with Web Crypto (`crypto.subtle` PBKDF2 + AES-GCM) using the user's master password—never store plaintext secrets in `localStorage`."""
 
 COMPARE_SYSTEM = """You write cases.py. Every case in it runs against the original and the changed version of some code, so a
 reviewer can see what really changed. Two functions are already defined; everything else (processes, folders,
@@ -177,6 +207,9 @@ cli("name", "script.py", ["first", "args"], ["second", "args"], files={"in.csv":
 - Write 8 to 12 calls and nothing else, apart from standard library imports and small helper functions. Do not import
   case, cli or load. No comments, no prints, no
   paths, no loops around the calls. Call every function that changed at least once with two or more records or values. Never import the module under test yourself: use load("module").
+- Write the first 2-3 cases specifically to reproduce EVERY symptom in "What the person said" (for crashed
+  workers/leases/timeouts: pass a mutable fake clock, claim an item WITHOUT calling ack/fail, advance the clock past
+  the lease/timeout, and call `claim()`/`acquire()` directly; for poison pills/retries: fail past `max_attempts`).
 - Cover normal input; each limit stated in docstrings and comments, exactly at the limit; empty and malformed input;
   and whatever the person complained about.
 - When the code takes records: one case where two records share a key but differ in their other values, and one where
@@ -205,9 +238,14 @@ You get their words, the original files and the changed files. Look for:
    stderr, or a control that does nothing.
 Write one line of at most 30 words for each defect you are sure of:
 DEFECT: <file and function>: <a concrete input, what happens, what should happen>
-When observed results are given, trust them over your own tracing and judge every line where before and after differ,
-and every line that still crashes. A difference nobody asked for is a DEFECT. For a difference that a planned change
-explains, write this instead:
+When observed results are given, trust them over your own tracing and judge EVERY line where:
+(a) before and after differ (an unrequested difference is a DEFECT; a planned fix is WANTED),
+(b) a case still crashes, OR
+(c) before and after are STILL IDENTICAL on a case testing the exact bug the user complained about (e.g. lease
+expiry still returns `None` because running items were removed from the queue being iterated) — an unchanged broken
+result is a DEFECT! Also check for unreachable recovery branches (such as checking `status == 'running'` inside a
+loop over a pending queue from which running items were already removed).
+For a difference that a planned change explains, write this instead:
 WANTED: <case>: <the planned change, docstring, comment or words that ask for this result>
 Planned changes were decided before editing, by reading the docstrings: a result that a planned change asks for is
 WANTED even though it differs from the original. Never write a DEFECT that asks for the original result back where a
@@ -239,7 +277,9 @@ TEST_WRITER_SYSTEM = """You write pytest tests for a program that was just writt
 Reply with exactly one ```python code block containing the complete test file, and nothing else."""
 
 REPRO_TEST_SYSTEM = """You write a minimal FAIL_TO_PASS pytest reproduction test for a reported bug before any fix is applied.
-The test MUST fail on the current buggy code and pass once the bug described in the task is fixed.
+Write 2-3 standalone top-level `def test_...()` functions (never wrap them in a class).
+Call ONLY classes, functions, methods, and parameters that ALREADY exist in the shown code — NEVER invent new method names.
+The tests MUST fail by assertion (or reproducing the reported crash) on the current buggy code and pass once fixed.
 Reply with exactly one ```python code block containing the complete test file, and nothing else."""
 
 ADVERSARIAL_TEST_SYSTEM = """You are an adversarial QA engineer. Given a task and a passing implementation, write 2-3
@@ -278,7 +318,9 @@ TEST_REPAIR_NOTE = (
 
 REPAIR_INSTRUCTIONS = (
     "Your previous change failed verification. Fix it with new SEARCH/REPLACE blocks against the "
-    "CURRENT file contents shown below (line numbers are for reference only; do not copy them)."
+    "CURRENT file contents shown below (line numbers are for reference only; do not copy them). "
+    "When narrowing optional numeric types (`int | None`, `float | None`) for typecheckers, ALWAYS use "
+    "`is not None` (never truthiness `if x:`, since `0` and `0.0` are valid values)."
 )
 
 TOOL_FOLLOWUP = (
@@ -327,7 +369,7 @@ def render_files(files: dict[str, str], numbered: bool = False) -> str:
 
 
 Section = tuple[str, str]
-SHORT_REQUEST_WORDS = 16
+SHORT_REQUEST_WORDS = 20
 
 
 def _render(sections: Sequence[Section]) -> str:
@@ -368,9 +410,12 @@ def test_writer_message(task: str, programs: dict[str, str], target: str, proble
 
 
 REQUIREMENT_CHECK_SYSTEM = """You review a finished change against the task's numbered requirements.
-For each requirement, trace the code by hand on a small example input AND a tricky boundary case (such as
-multi-year/leap-year gaps, arbitrary loop limits, operator associativity, state corruption after an exception,
-error propagation vs short-circuiting, or exact counter accounting) and decide whether it is met.
+For each requirement, trace EVERY formula and branch by hand on BOTH a small normal input AND an extreme boundary
+input (such as exact threshold equality `==`, floor clamping to `0` when discount > amount, negative/zero inputs,
+filtered totals vs unfiltered totals, 1-based vs 0-based IDs/pages, multi-year leap gaps, corrupt/malformed input
+raising `ValueError` without mutating existing state, expired lease reclamation in `claim()` before returning
+`None`, retry exhaustion moving poison-pill jobs to dead-letter, or state preservation after exceptions) and decide
+whether it is met.
 Reply with one line per requirement, in order:
 N. MET
 N. NOT MET: <a concrete input and what the code does wrong>
@@ -519,7 +564,10 @@ def self_correct_message(
 
 def repro_test_message(task: str, files: dict[str, str], target: str) -> str:
     return (f"## Bug / Task\n{task}\n\n## Current code\n{render_files(files)}\n\n"
-            f"Write a minimal pytest reproduction test that FAILS on the current code and PASSES once fixed. "
+            f"Write minimal pytest reproduction test function(s) covering EVERY distinct bug or failure mode "
+            f"described in the task (e.g., if a class takes a `clock`/`lease`/`timeout`, start the fake clock at "
+            f"`0.0`, test advancing past expiry and calling `claim()`/`acquire()` directly; test retry limits / "
+            f"malformed input / edge cases explicitly). Each test MUST FAIL on the current code and PASS once fixed. "
             f"Save target: {target}. Use only stdlib/pytest and existing module imports.")
 
 

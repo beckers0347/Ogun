@@ -140,7 +140,7 @@ def default_loop_factory(req: RunRequest, sink: Callable[[LoopEvent], None], can
                       LoopConfig(max_attempts=req.max_attempts, test_command=req.test_command or None,
                                  requirement_check=client.reasons(),
                                  adversarial_check=client.reasons(), second_look=client.reasons(),
-                                 closing_message=True,
+                                 repro_first=client.reasons(), closing_message=True,
                                  num_ctx=profile.num_ctx, candidates=req.candidates or default_n(profile),
                                  mode=req.scope),
                       on_event=sink, cancel=cancel, extensions=ExtensionBridge.from_root(OGUN_ROOT, ws),

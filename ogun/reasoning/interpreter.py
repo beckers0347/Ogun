@@ -40,8 +40,9 @@ _TAIL = re.compile(r"\s+(?:for|in|with|using)\s+[^,;\n]{1,32}$", re.I)
 
 _QUESTION = re.compile(
     r"^\s*(?:what|why|how|when|where|which|who|whose|is|are|was|were|does|do|did|can|could|should|would|"
-    r"will|explain|describe|tell me|summari[sz]e|compare|walk me through|help me understand|what's|whats)\b",
+    r"will|explain|describe|tell me|summari[sz]e|compare|walk me through|help me understand|what's|whats)(?!\.\w)\b",
     re.I)
+_LEADING_FILENAME = re.compile(r"^\s*[\w./\\-]+\.[A-Za-z0-9]{1,6}\b")
 _CONCEPTUAL_Q = re.compile(
     r"^\s*(?:what(?:'s|\s+is|\s+are)\s+the\s+difference\s+between|explain\s+(?:the\s+difference|how|why)|"
     r"how\s+(?:does|do|did)\b|compare\s+\w+\s+(?:and|vs\.?)\s+\w+)",
@@ -54,8 +55,8 @@ _EDIT_VERB = re.compile(
     r"debug|optimi[sz]e|extract|split|inline|simplify|consolidate|support|handle|ensure|resolve|"
     r"prevent|validate|clean\s+up|wire|expose|extend|enable|disable)\b", re.I)
 _IMPERATIVE = re.compile(r"^\s*(?:please\s+|then\s+|and\s+|now\s+)*" + _EDIT_VERB.pattern, re.I)
-_JOINED_EDIT = re.compile(r"\b(?:and|then|,)\s*(?:please\s+|also\s+)?" + _EDIT_VERB.pattern, re.I)
-_SENTENCES = re.compile(r"(?<=[.?!])\s+|\n+")
+_JOINED_EDIT = re.compile(r"(?:[;,]\s*|\b(?:and|then)\b\s+)(?:please\s+|also\s+)?" + _EDIT_VERB.pattern, re.I)
+_SENTENCES = re.compile(r"(?<=[.?!;])\s+|\n+")
 # "can you look at the report script, numbers seem off": a complaint about their code, not a question.
 _COMPLAINT = re.compile(
     r"\b(?:(?:seems?|looks?|is|are|feels?|goes|went|comes?\s+out)\s+(?:\w+\s+)?(?:off|wrong|broken|buggy|messed\s+up)|"
@@ -83,6 +84,8 @@ def wants_answer(request: str) -> bool:
         return False  # an instruction anywhere ("... Fix it.", "explain and fix") makes it a task
     if _ASK_TO_DO.match(text):
         return not (_EDIT_VERB.search(text) or _COMPLAINT.search(text))  # "can you add X" is a polite edit request
+    if _LEADING_FILENAME.match(text):
+        return False  # e.g. "summarize.py crashes on BOM files" is a coding task, never a summarize-question
     if _QUESTION.match(text):
         return True
     return text.endswith("?")  # no instruction anywhere, so the "?" decides
@@ -116,8 +119,8 @@ def capabilities(request: str) -> list[str]:
     return [p for p in parts if len(p) > 1][:8]
 
 
-_CODE_FILE = re.compile(r"[\w./\\-]+\.(?:py|pyw|js|mjs|ts|tsx|jsx|rs|go|cs|cpp|cc|cxx|c|h|hpp|java|kt|rb|lua|"
-                        r"sh|ps1|php|swift)\b", re.I)
+_CODE_FILE = re.compile(r"[\w./\\-]+\.(?:py|pyw|js|mjs|cjs|ts|tsx|jsx|rs|go|cs|cpp|cc|cxx|c|h|hpp|hh|hxx|"
+                        r"java|kt|rb|lua|gd|gdshader|tscn|tres|hlsl|glsl|wgsl|html|htm|css|sh|ps1|php|swift)\b", re.I)
 _TEST_FILE = re.compile(r"(?:^|/)(?:tests?/|test_[^/]*$|[^/]*_test\.\w+$)", re.I)
 SMALL_TASK_WORDS = 80
 

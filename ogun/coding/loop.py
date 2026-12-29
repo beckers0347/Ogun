@@ -71,6 +71,17 @@ _NOT_A_DEFECT = re.compile(r"\b(?:is|are|looks|seems) (?:actually |also |still )
 _DOCS_REQUEST = re.compile(r"\b(?:docstrings?|docs?|documentation|comments?)\b", re.I)
 _HTML_SCRIPT = re.compile(r"<script\b([^>]*)>(.*?)</script\s*>", re.S | re.I)
 _JS_ID_LOOKUP = re.compile(r"""getElementById\(\s*["']([\w-]+)["']\s*\)""")
+_JS_INNER_HTML = re.compile(r"\.innerHTML\s*[+]?=")
+_UE_MARKER = re.compile(r"\b(?:UCLASS|USTRUCT|UENUM|UINTERFACE|GENERATED_BODY|DOREPLIFETIME|GetLifetimeReplicatedProps)\b|\.generated\.h")
+_UE_TASK_HINT = re.compile(r"\b(?:unreal|ue5|ue4|uclass|ustruct|uactorcomponent|ucomponent|doreplifetime|blueprintcallable)\b", re.I)
+_GD3_LEGACY = re.compile(r"(?:^|\n)\s*(?:export\s*\(|onready\s+var\b)|\byield\s*\(|\bemit_signal\s*\(")
+_GD3_LINE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (re.compile(r"^\s*export\s*\("), "use `@export` instead of Godot 3 `export(...)`"),
+    (re.compile(r"^\s*onready\s+var\b"), "use `@onready var` instead of Godot 3 `onready var`"),
+    (re.compile(r"\byield\s*\("), "use `await ...` instead of Godot 3 `yield(...)`"),
+    (re.compile(r"\bemit_signal\s*\("), "use `signal_name.emit(...)` instead of Godot 3 `emit_signal(...)`"),
+)
+_GODOT_TASK_HINT = re.compile(r"\b(?:godot|gdscript)\b|\.gd\b", re.I)
 _REPO_HINT = re.compile(
     r"\b(this repo|this project|this codebase|the repo|the project|the codebase|our code|in this workspace|my code)\b",
     re.I,
@@ -78,12 +89,14 @@ _REPO_HINT = re.compile(
 _FOLLOWUP_PRONOUN = re.compile(r"\b(they|them|those|these|their|it|that|ones?)\b", re.I)
 _PYTEST_COUNTS = re.compile(r"(\d+) (passed|failed|errors?)\b")
 SHORT_THINK_CHARS = 24_000   # about 6,000 tokens, two minutes on a mid-range card
+DEFAULT_CODING_THINK_CHARS = 24_000  # guard non-short coding attempts against runaway loops
 REVIEW_THINK_CHARS = 10_000
 CASES_MAX_CHARS = 12_000
 CLOSING_MAX_CHARS = 4_000
 REVIEW_MAX_CHARS = 3_000     # a review longer than this is the model arguing with itself, not a list of findings
 COMPARE_TIMEOUT_S = 120.0
 RUFF_GATE = "E9,F63,F7,F82"
+RUFF_CLEANUP_GATE = "E9,F63,F7,F82,F401,F841"
 TYPECHECK_RULES = frozenset({
     "reportArgumentType",
     "reportReturnType",
@@ -376,7 +389,7 @@ class CodingLoop:
                 and importlib.util.find_spec("pytest") is not None)
 
     def verify(self, changed: Sequence[str], attempt: int = 0, test_files: Sequence[str] = (),
-               new_programs: Sequence[str] = ()) -> VerifyReport:
+               new_programs: Sequence[str] = (), cleanup: bool = False) -> VerifyReport:
         py_files = [f for f in changed if f.endswith(".py") and self._safe_exists(f)]
         self._emit(Step.VERIFYING, f"verifying {len(changed)} file(s)", attempt, None, files=list(changed))
 
@@ -405,7 +418,8 @@ class CodingLoop:
         if self.cfg.use_ruff and py_files:
             if shutil.which("ruff"):
                 self._check_cancel()
-                res = self.ws.run(["ruff", "check", "--no-cache", "--select", RUFF_GATE,
+                gate = RUFF_CLEANUP_GATE if cleanup else RUFF_GATE
+                res = self.ws.run(["ruff", "check", "--no-cache", "--select", gate,
                                    "--output-format", "concise", *py_files])
                 lint_ok = res.ok
                 self._emit(Step.LINT, "ruff ok" if res.ok else "ruff FAILED", attempt, res.ok, output=res.output)
@@ -478,6 +492,29 @@ class CodingLoop:
                     if not res.ok:
                         failing.append(rel)
                         failures.append(f"Lua syntax error in {rel}:\n{res.output}")
+            elif low.endswith((".h", ".hpp", ".hh", ".hxx", ".cpp", ".cc", ".cxx")):
+                ue_problems = self._verify_unreal_cpp(rel, self.ws.read(rel))
+                if ue_problems:
+                    failing.append(rel)
+                    failures.append(f"C++/Unreal issues in {rel}:\n" + "\n".join(ue_problems))
+            elif low.endswith(".gd"):
+                gd_problems = self._verify_gdscript(rel, self.ws.read(rel))
+                if gd_problems:
+                    failing.append(rel)
+                    failures.append(f"Godot GDScript issues in {rel}:\n" + "\n".join(gd_problems))
+            elif low.endswith(".cs"):
+                cs_src = self.ws.read(rel)
+                if cs_src.count("{") != cs_src.count("}"):
+                    failing.append(rel)
+                    failures.append(f"C# syntax error in {rel}: unbalanced curly braces {{ vs }}")
+        if any(f.lower().endswith(".cs") for f in changed) and any(self.ws.iter_files((".csproj",))):
+            dotnet = shutil.which("dotnet")
+            if dotnet:
+                sdks = self.ws.run([dotnet, "--list-sdks"], timeout=15.0)
+                if sdks.ok and sdks.stdout.strip():
+                    res = self.ws.run([dotnet, "build", "--nologo", "-v", "q"], timeout=120.0)
+                    if not res.ok:
+                        failures.append(f"dotnet build failed:\n{res.output}")
         if any(f.lower().endswith((".ts", ".tsx")) for f in changed) and self._safe_exists("tsconfig.json"):
             tsc = shutil.which("tsc")
             if tsc:
@@ -499,21 +536,115 @@ class CodingLoop:
     def _html_problems(self, page: str) -> list[str]:
         """Inline scripts must parse, and ids they look up must exist: the usual reasons a page does nothing."""
         problems: list[str] = []
-        scripts = [body for attrs, body in _HTML_SCRIPT.findall(page)
-                   if "src=" not in attrs.lower() and "json" not in attrs.lower() and body.strip()]
+        script_matches = [
+            m for m in _HTML_SCRIPT.finditer(page)
+            if "src=" not in m.group(1).lower() and "json" not in m.group(1).lower() and m.group(2).strip()
+        ]
+        scripts = [m.group(2) for m in script_matches]
         node = shutil.which("node")
         if node:
-            for number, body in enumerate(scripts, 1):
+            for number, m in enumerate(script_matches, 1):
+                body = m.group(2)
+                start_line = page[:m.start(2)].count("\n")
                 with tempfile.TemporaryDirectory(prefix="ogun-html-") as tmp:
                     path = Path(tmp) / ("script.mjs" if re.search(r"^\s*(?:import|export)\b", body, re.M) else "script.js")
                     path.write_text(body, encoding="utf-8")
                     res = self.ws.run([node, "--check", str(path)], timeout=30.0)
                 if not res.ok:
-                    problems.append(f"script {number} does not parse:\n{res.output[:1500]}")
+                    out = res.output[:1500]
+                    lm = re.search(r"script\.m?js:(\d+)", out)
+                    hint = f" (near HTML line {start_line + int(lm.group(1))})" if lm else ""
+                    problems.append(f"script {number} does not parse{hint}:\n{out}")
         code = "\n".join(scripts)
         for wanted in dict.fromkeys(_JS_ID_LOOKUP.findall(code)):
             if not re.search(rf"""\bid\s*=\s*["'`]?{re.escape(wanted)}\b""", page):
                 problems.append(f"the script looks up id '{wanted}', but no element has that id")
+        if _JS_INNER_HTML.search(code):
+            problems.append(
+                "unsafe `.innerHTML` assignment detected: clear containers with `el.replaceChildren()` or "
+                "`el.textContent = ''`, and build nodes with `document.createElement()` + `.textContent`"
+            )
+        if re.search(r"password|vault", page, re.I) and "localStorage" in code and "crypto.subtle" not in code:
+            problems.append("password/vault app stores data in localStorage without Web Crypto (`crypto.subtle`) encryption")
+        return problems
+
+    def _verify_unreal_cpp(self, rel: str, source: str) -> list[str]:
+        """Static hygiene checks for C++ and Unreal Engine 5 UHT headers/sources."""
+        problems: list[str] = []
+        if source.count("{") != source.count("}"):
+            problems.append("unbalanced curly braces `{` vs `}`")
+        low = rel.lower()
+        if low.endswith((".h", ".hpp")):
+            if not _UE_MARKER.search(source):
+                return problems
+            if "#pragma once" not in source and "#ifndef" not in source:
+                problems.append("header is missing `#pragma once` include guard")
+            includes = re.findall(r'^\s*#include\s+[<"]([^>"]+)[>"]', source, re.M)
+            gen_indices = [i for i, inc in enumerate(includes) if inc.endswith(".generated.h")]
+            if gen_indices and gen_indices[-1] != len(includes) - 1:
+                problems.append("UHT rule violated: `.generated.h` MUST be the very last `#include` in the header")
+            if re.search(r"\b(?:UCLASS|USTRUCT)\s*\(", source) and "GENERATED_BODY()" not in source:
+                problems.append("UCLASS/USTRUCT is missing `GENERATED_BODY()`")
+            rep_props = list(re.finditer(r"ReplicatedUsing\s*=\s*(\w+)", source))
+            has_replicated = bool(rep_props) or bool(re.search(r"UPROPERTY\s*\([^)]*\bReplicated\b", source))
+            for m in rep_props:
+                fn = m.group(1)
+                if not re.search(rf"\bvoid\s+{re.escape(fn)}\s*\(", source):
+                    problems.append(f"ReplicatedUsing={fn} has no matching `UFUNCTION() void {fn}()` declaration in header")
+            if has_replicated:
+                cpp_rel = re.sub(r"\.h(?:pp)?$", ".cpp", rel, flags=re.I)
+                if self._safe_exists(cpp_rel):
+                    cpp_src = self.ws.read(cpp_rel)
+                    if "DOREPLIFETIME" not in cpp_src:
+                        problems.append(f"header declares replicated properties but {cpp_rel} is missing `DOREPLIFETIME` in `GetLifetimeReplicatedProps`")
+                    if "Net/UnrealNetwork.h" not in cpp_src:
+                        problems.append(f"header declares replicated properties but {cpp_rel} is missing `#include \"Net/UnrealNetwork.h\"`")
+        elif low.endswith((".cpp", ".cc", ".cxx")):
+            h_rel = re.sub(r"\.c(?:pp|c|xx)$", ".h", rel, flags=re.I)
+            h_src = self.ws.read(h_rel) if self._safe_exists(h_rel) else ""
+            header_has_rep = bool(
+                re.search(r"ReplicatedUsing\s*=\s*\w+|UPROPERTY\s*\([^)]*\bReplicated\b", h_src)
+            )
+            uses_rep = "DOREPLIFETIME" in source or "GetLifetimeReplicatedProps" in source
+            if header_has_rep and "DOREPLIFETIME" not in source:
+                problems.append(f"paired header {h_rel} declares replicated properties but {rel} is missing `DOREPLIFETIME` in `GetLifetimeReplicatedProps`")
+            if (header_has_rep or uses_rep) and "Net/UnrealNetwork.h" not in source:
+                problems.append(f"{rel} uses Unreal replication (`DOREPLIFETIME`/`GetLifetimeReplicatedProps`) without `#include \"Net/UnrealNetwork.h\"`")
+        return problems
+
+    def _verify_gdscript(self, rel: str, source: str) -> list[str]:
+        """Static checks for Godot 4 GDScript (plus `godot --headless --check-only` when installed)."""
+        problems: list[str] = []
+        if source.count("(") != source.count(")"):
+            problems.append("unbalanced parentheses `(` vs `)`")
+        if source.count("[") != source.count("]"):
+            problems.append("unbalanced brackets `[` vs `]`")
+        is_godot4 = False
+        if self._safe_exists("project.godot"):
+            proj = self.ws.read("project.godot")
+            is_godot4 = "config_version=5" in proj
+        if is_godot4 or "@export" in source or "@onready" in source:
+            hits: list[str] = []
+            for lineno, line in enumerate(source.splitlines(), 1):
+                code_part = line.split("#", 1)[0]
+                if not code_part.strip():
+                    continue
+                for rx, hint in _GD3_LINE_PATTERNS:
+                    if rx.search(code_part):
+                        hits.append(f"line {lineno}: `{code_part.strip()[:90]}` -> {hint}")
+                        break
+            if hits:
+                shown = hits[:15]
+                extra = f"\n... and {len(hits) - 15} more line(s)" if len(hits) > 15 else ""
+                problems.append(
+                    f"Godot 3 legacy syntax found on {len(hits)} line(s) (invalid in Godot 4; fix ALL of them):\n"
+                    + "\n".join(shown) + extra
+                )
+        godot = shutil.which("godot") or shutil.which("godot4")
+        if godot and self._safe_exists("project.godot"):
+            res = self.ws.run([godot, "--headless", "--check-only", "--script", rel], timeout=30.0)
+            if not res.ok:
+                problems.append(f"godot check failed:\n{res.output[:1200]}")
         return problems
 
     def _has_type_annotations(self, rel: str) -> bool:
@@ -837,7 +968,8 @@ class CodingLoop:
         self._check_cancel()
         files = fit_files(files, max(self.budget.chars // 2, 2000))
         reply = self._ask([Message("system", prompts.REQUIREMENT_CHECK_SYSTEM),
-                           Message("user", prompts.requirement_check_message(stage.task, reqs, files))], 0.0, attempt)
+                           Message("user", prompts.requirement_check_message(stage.task, reqs, files))],
+                          0.0, attempt, think_limit=REVIEW_THINK_CHARS, max_chars=REVIEW_MAX_CHARS)
         unmet = [f"{n}. {reqs[int(n) - 1]}: {why.strip() or 'not met'}"
                  for n, why in _NOT_MET.findall(reply) if 0 < int(n) <= len(reqs)]
         msg = (f"requirements not met: {len(unmet)}" if unmet else "every requirement met")
@@ -914,12 +1046,19 @@ class CodingLoop:
 
     def _ask(self, messages: list[Message], temperature: float, attempt: int, seed: int | None = None,
              use_worker: bool = False, think_limit: int = 0, max_chars: int = 0) -> str:
-        """One reply. Past ``think_limit`` characters of thinking with no answer, ask again without thinking:
-        on small jobs the model otherwise sometimes argued with itself for ten minutes and changed nothing."""
+        """One reply. Past ``think_limit`` characters of thinking with no answer (or after a
+        thinking-loop abort), immediately ask again without thinking so attempts never stall empty."""
         model = self.worker_llm if use_worker else self.llm
-        limit = think_limit or self._think_limit
-        if not limit or getattr(model, "think", None) is False or not hasattr(model, "max_think_chars"):
-            return self._ask_once(model, messages, temperature, attempt, seed, max_chars)
+        limit = think_limit or self._think_limit or DEFAULT_CODING_THINK_CHARS
+        if getattr(model, "think", None) is False or not hasattr(model, "max_think_chars"):
+            reply = self._ask_once(model, messages, temperature, attempt, seed, max_chars)
+            if reply.strip() or not hasattr(model, "think") or getattr(model, "think", None) is False:
+                return reply
+            had_think, model.think = model.think, False
+            try:
+                return self._ask_once(model, messages, temperature, attempt, seed, max_chars)
+            finally:
+                model.think = had_think
         had, model.max_think_chars = model.max_think_chars, limit
         try:
             reply = self._ask_once(model, messages, temperature, attempt, seed, max_chars)
@@ -1106,10 +1245,11 @@ class CodingLoop:
                           snapshot: dict[str, str | None]) -> str | None:
         """Write a FAIL_TO_PASS reproduction test and keep it only if it genuinely fails on unpatched code."""
         if not (self.cfg.repro_first and self.cfg.auto_tests and not self.cfg.test_command
+                and not prompts.is_cleanup_request(stage.task)
                 and importlib.util.find_spec("pytest") is not None):
             return None
         py_ctx = {p: txt for p, txt in stage.context.items() if p.endswith(".py") and not is_test_file(p)}
-        if not py_ctx:
+        if not py_ctx or self._discover_existing_tests(list(py_ctx)):
             return None
         target = "tests/test_ogun_repro.py"
         if stage.tests_written and self._safe_exists(stage.tests_written):
@@ -1117,22 +1257,37 @@ class CodingLoop:
         self._check_cancel()
         self._emit(Step.TEST, "writing FAIL_TO_PASS reproduction test", attempt, None)
         files = fit_files(py_ctx, max(self.budget.chars // 2, 2000))
-        reply = self._ask([Message("system", prompts.REPRO_TEST_SYSTEM),
-                           Message("user", prompts.repro_test_message(stage.task, files, target))], 0.1, attempt)
+        with self._without_thinking():
+            reply = self._ask([Message("system", prompts.REPRO_TEST_SYSTEM),
+                               Message("user", prompts.repro_test_message(stage.task, files, target))], 0.1, attempt)
         path, code, _ = extract_tests(reply, target)
         if not code or self._lint_text(path, code):
             return None
         if path not in snapshot:
             snapshot.update(self.patcher.snapshot([path]))
         self.ws.write(path, code)
-        # Prove FAIL_TO_PASS: the repro test must fail on the unpatched workspace.
+        # Prove FAIL_TO_PASS: the repro test must fail on the unpatched workspace
+        # for a genuine behavioral/assertion reason, not a hallucinated API or import mistake.
         res = self._run_tests([sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", path], sandboxed=True)
-        if res.ok:
+        bad_repro = any(tok in res.output for tok in ("ImportError", "ModuleNotFoundError", "NameError", "SyntaxError", "AttributeError"))
+        if res.ok or bad_repro:
             self.patcher.restore({path: snapshot.get(path)})
             return None
         stage.tests_written = path
         self._emit(Step.TEST, f"confirmed failing repro test {path}", attempt, True)
         return path
+
+    def _cleanup_repro_test(self, repro_path: str | None, snapshot: dict[str, str | None]) -> None:
+        """Remove ephemeral Ogun-created repro test so the workspace stays spotless after verification."""
+        if not repro_path or snapshot.get(repro_path) is not None:
+            return
+        self.patcher.restore({repro_path: None})
+        parent = (self.ws.root / repro_path).parent
+        try:
+            if parent != self.ws.root and parent.is_dir() and not any(parent.iterdir()):
+                parent.rmdir()
+        except OSError:
+            pass
 
     def _ask_with_tools(self, messages: list[Message], temperature: float, attempt: int, tools: set[str],
                         seed: int | None = None, stage: _Stage | None = None,
@@ -1300,7 +1455,8 @@ class CodingLoop:
                 f for f, before_text in snapshot.items()
                 if before_text is None and f.endswith(".py") and not is_test_file(f) and self._safe_exists(f))
             trial.diff = self._stage_diff(snapshot)
-            report = self.verify(patch.files, attempt, tests, new_programs)
+            is_cleanup = prompts.is_cleanup_request(stage.task)
+            report = self.verify(patch.files, attempt, tests, new_programs, cleanup=is_cleanup)
             if report.needs_tests:
                 target = self._write_tests(stage, new_programs, attempt, snapshot, before)
                 if target:
@@ -1407,6 +1563,7 @@ class CodingLoop:
                     if repair and short and stage.inspected:
                         self._keep_spec_docstrings(stage, best.patch.files, snapshot, attempt)
                     self._remember_best(stage, best, snapshot)
+                review_rejected = False
                 if best.ok:
                     # Skip heavy reasoning requirement_check if a fast worker edit already passed existing repo tests.
                     worker_verified_existing = (
@@ -1431,7 +1588,10 @@ class CodingLoop:
                             best.duplicate = False
                             missed = "adversarial"
                     if not missed:
-                        return StageResult(True, attempt, touched, "all checks passed", response)
+                        self._cleanup_repro_test(repro_path, snapshot)
+                        return StageResult(True, attempt, [p for p in touched if p != repro_path], "all checks passed", response)
+                    review_rejected = True
+                    best_beam = None  # never backtrack a later repair to a review-rejected state
                     if missed != "adversarial":
                         stage.fallback = {p: (self.ws.read(p) if self._safe_exists(p) else None) for p in snapshot}
                         template = prompts.SECOND_LOOK_MISSED if vague else prompts.REQUIREMENTS_MISSED
@@ -1444,7 +1604,7 @@ class CodingLoop:
                 stage.attempt_memory.append(f"- Attempt {attempt}: edited [{edited_list}] -> {err_head}")
                 # Beam backtracking: retain the highest-scoring partial state; if this attempt regressed
                 # sharply (e.g. broke syntax or patch failed), restore the best beam node before next repair.
-                if beam_w > 1 and snapshot:
+                if beam_w > 1 and snapshot and not review_rejected:
                     cur_score = self.evaluator.score(best.candidate(), stage.plan).total
                     if best.patch is not None and best.patch.ok and (best_beam is None or cur_score >= best_beam[0]):
                         state = {p: (self.ws.read(p) if self._safe_exists(p) else None) for p in snapshot}
@@ -1458,10 +1618,11 @@ class CodingLoop:
             raise
         if stage.fallback is not None:  # the requirement repair never passed: keep the version that did
             self.patcher.restore({p: stage.fallback.get(p, before) for p, before in snapshot.items()})
+            self._cleanup_repro_test(repro_path, snapshot)
             note = "a review found requirements that may not be met, and the fix for them did not pass its checks"
             self._emit(Step.ROLLBACK, "kept the earlier version that passed every check", attempt, None)
             self.report.notes.append(f"{note}: {stage.fallback_reason}" if stage.fallback_reason else note)
-            kept = [p for p in touched if self._safe_exists(p)]
+            kept = [p for p in touched if p != repro_path and self._safe_exists(p)]
             return StageResult(True, attempt, kept, "all checks passed", response)
         if stage.best_kept is not None and self.cfg.rollback_on_failure:
             _, passed, total, files = stage.best_kept
@@ -1553,6 +1714,11 @@ class CodingLoop:
             if existing:
                 note = prompts.SHORT_CLEANUP_NOTE if prompts.is_cleanup_request(repo_query) else prompts.SHORT_EDIT_NOTE
             out.append(("What a short request needs", note))
+        target_files = list(plan.target_files) if plan else []
+        if _UE_TASK_HINT.search(repo_query) or any(f.lower().endswith((".h", ".hpp", ".cpp")) and self._safe_exists(f) and _UE_MARKER.search(self.ws.read(f)) for f in target_files):
+            out.append(("Unreal Engine 5 C++ rules", prompts.UE5_CPP_NOTE))
+        if _GODOT_TASK_HINT.search(repo_query) or self._safe_exists("project.godot") or any(f.lower().endswith(".gd") for f in target_files):
+            out.append(("Godot 4 GDScript rules", prompts.GODOT4_GDSCRIPT_NOTE))
         if plan is not None:
             out.append(("Plan", _render_plan(plan)))
         if skills:

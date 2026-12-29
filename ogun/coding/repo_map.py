@@ -36,6 +36,7 @@ LANGUAGES: dict[str, str] = {
     ".c": "cpp", ".h": "cpp", ".cc": "cpp", ".cpp": "cpp", ".cxx": "cpp", ".hpp": "cpp", ".hh": "cpp", ".hxx": "cpp",
     ".ts": "typescript", ".tsx": "tsx", ".js": "javascript", ".jsx": "javascript", ".mjs": "javascript",
     ".cjs": "javascript", ".rs": "rust", ".cs": "csharp", ".lua": "lua",
+    ".gd": "gdscript",
 }
 MAX_FILE_BYTES = 400_000
 CHARS_PER_TOKEN = 3.5
@@ -180,6 +181,7 @@ _COMMENTS = {
     "tsx": re.compile(r"//[^\n]*|/\*.*?\*/", re.S), "javascript": re.compile(r"//[^\n]*|/\*.*?\*/", re.S),
     "rust": re.compile(r"//[^\n]*|/\*.*?\*/", re.S), "csharp": re.compile(r"//[^\n]*|/\*.*?\*/", re.S),
     "lua": re.compile(r"--\[\[.*?\]\]|--[^\n]*", re.S), "python": re.compile(r"#[^\n]*"),
+    "gdscript": re.compile(r"#[^\n]*"),
 }
 _STRINGS = re.compile(r"\"(?:\\.|[^\"\\\n])*\"|'(?:\\.|[^'\\\n])*'|`(?:\\.|[^`\\])*`", re.S)
 _CONTROL = r"(?:if|for|while|switch|catch|return|sizeof|elseif|until|foreach|using|lock|fixed|new)"
@@ -210,6 +212,13 @@ _DEFS: dict[str, list[tuple[str, re.Pattern[str]]]] = {
         ("function", re.compile(r"^\s*(?:local\s+)?function\s+([\w.:]+)\s*\(", re.M)),
         ("function", re.compile(r"^\s*(?:local\s+)?([\w.]+)\s*=\s*function\s*\(", re.M)),
     ],
+    "gdscript": [
+        ("class", re.compile(r"^\s*class_name\s+(\w+)", re.M)),
+        ("class", re.compile(r"^\s*class\s+(\w+)", re.M)),
+        ("signal", re.compile(r"^\s*signal\s+(\w+)", re.M)),
+        ("enum", re.compile(r"^\s*enum\s+(\w+)", re.M)),
+        ("function", re.compile(r"^\s*(?:static\s+)?func\s+(\w+)\s*\(", re.M)),
+    ],
     "python": [
         ("class", re.compile(r"^\s*class\s+(\w+)", re.M)),
         ("function", re.compile(r"^\s*(?:async\s+)?def\s+(\w+)", re.M)),
@@ -222,6 +231,7 @@ _IMPORTS: dict[str, re.Pattern[str]] = {
     "rust": re.compile(r"^\s*(?:pub\s+)?(?:use|mod)\s+([\w:]+)", re.M),
     "csharp": re.compile(r"^\s*using\s+(?:static\s+)?([\w.]+)\s*;", re.M),
     "lua": re.compile(r"require\s*\(?\s*['\"]([^'\"]+)['\"]"),
+    "gdscript": re.compile(r"(?:(?:pre)?load\s*\(\s*['\"](?:res://)?([^'\"]+)['\"]|^\s*extends\s+(\w+))", re.M),
     "python": re.compile(r"^\s*(?:from\s+([\w.]+)\s+import|import\s+([\w.]+))", re.M),
 }
 _IMPORTS["tsx"] = _IMPORTS["javascript"] = _IMPORTS["typescript"]

@@ -3,3 +3,5 @@ results_baseline/
 results_v2/
 results_v3/
 prompt_tests_*.json
+coding_results_*/
+coding_5tasks_*.json

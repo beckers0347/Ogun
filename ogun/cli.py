@@ -240,7 +240,8 @@ def _run_coding(args: argparse.Namespace, cfg: OgunConfig) -> int:
     loop = CodingLoop(
         client, ws,
         LoopConfig(max_attempts=args.attempts, test_command=args.test_cmd, requirement_check=client.reasons(),
-                   adversarial_check=client.reasons(), second_look=client.reasons(), closing_message=True,
+                   adversarial_check=client.reasons(), second_look=client.reasons(), repro_first=client.reasons(),
+                   closing_message=True,
                    rollback_on_failure=not args.keep_failed, num_ctx=prof.num_ctx,
                    candidates=args.candidates or default_n(prof), mode=args.scope),
         on_event=print_event,
