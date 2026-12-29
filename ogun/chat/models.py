@@ -54,6 +54,9 @@ CHAT_TIER_MODELS: dict[int, tuple[str, ...]] = {
 CHAT_TIER_CTX: dict[int, int] = {1: 4096, 2: 8192, 3: 16384}
 # Reasoning + vision chat models (e.g. qwen3.5:9b) can hit Ollama runner EOF at 32k on <=12 GB cards.
 CHAT_SAFE_12GB_CTX = 8192
+# Split MoE reasoning models (e.g. qwen3.6:35b-a3b) overflow 12 GB VRAM into WDDM paging at 64k,
+# collapsing from ~32 tok/s to 0.04 tok/s. 16k keeps full prompt examples and smooth GPU speed.
+CHAT_SPLIT_12GB_CTX = 16384
 
 
 def build_chat_profile(base: HardwareProfile | None = None) -> HardwareProfile:
@@ -91,10 +94,11 @@ def create_chat_client(
         prof = client.fit_context()
         # A model split between GPU and CPU keeps the same window as the coding side, so switching between
         # chat and coding never reloads it.
-        if (not client.split and not cfg.num_ctx_override and 0 < prof.vram_gb <= 12.5
-                and prof.num_ctx > CHAT_SAFE_12GB_CTX):
-            prof = dataclasses.replace(prof, num_ctx=CHAT_SAFE_12GB_CTX)
-            client.profile = prof
+        if not cfg.num_ctx_override and 0 < prof.vram_gb <= 12.5:
+            cap = CHAT_SPLIT_12GB_CTX if client.split else CHAT_SAFE_12GB_CTX
+            if prof.num_ctx > cap:
+                prof = dataclasses.replace(prof, num_ctx=cap)
+                client.profile = prof
     return client, prof
 
 

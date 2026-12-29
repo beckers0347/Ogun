@@ -73,13 +73,22 @@ DIRECT_MAX_TOKENS = 12_000
 
 
 def _thinking_is_looping(tail: str) -> bool:
-    """Detect repetitive reasoning loops (e.g. same 160-char block repeated 3+ times)."""
-    if len(tail) < 1200:
+    """Detect repetitive reasoning loops (repeated blocks or repeated lines)."""
+    if len(tail) < 500:
+        return False
+    lines = [ln.strip() for ln in tail.splitlines() if len(ln.strip()) >= 30]
+    if len(lines) >= 10:
+        recent = lines[-10:]
+        if len(set(recent)) <= 3:
+            return True
+    if len(tail) < 900:
         return False
     sample = tail[-240:].strip()
-    if len(sample) < 120:
-        return False
-    return tail[:-240].count(sample[:120]) >= 3
+    if len(sample) >= 120 and tail[:-240].count(sample[:120]) >= 3:
+        return True
+    if len(sample) >= 60 and tail[:-180].count(sample[:60]) >= 5:
+        return True
+    return False
 
 
 class LLMClient:
@@ -341,6 +350,18 @@ class LLMClient:
 
     def chat(self, messages: Sequence[Message], temperature: float = 0.2, seed: int | None = None,
              json_schema: dict[str, Any] | None = None, include_thinking: bool = False) -> str:
+        # Guard reasoning calls against runaway thinking loops by streaming internally when no
+        # structured JSON schema is requested, so max_think_chars and _thinking_is_looping apply.
+        if self._reasons and self.think is not False and json_schema is None:
+            return "".join(
+                self.stream(
+                    messages,
+                    temperature=temperature,
+                    seed=seed,
+                    json_schema=None,
+                    include_thinking=include_thinking,
+                )
+            )
         url, payload = self._payload(messages, temperature, stream=False, seed=seed, json_schema=json_schema)
         data = self._post(url, payload, stream=False)
         if self.config.backend == "openai":

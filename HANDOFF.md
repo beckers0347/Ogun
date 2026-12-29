@@ -53,6 +53,12 @@ Ogun version 14, one run of every task: **4 of 7 solved, 40/43 tests**.
    dropped one `days_left` finding that would have reverted the fix. Results in `bench\runs\v15`, log `bench\v15.log`.
 2. **"Clean this up" changed behaviour.** It sorted the results, skipped incomplete users, raised an error for odd
    values and returned `[]` instead of `None`. The inspection's list of fixes should not apply to a cleanup.
+   **Fixed in 9d2833f, not yet run on the benchmark:** cleanup requests get a KEEP/TIDY inspection with no FIX lines,
+   their own guidance, and a review where every changed side-by-side case is a defect. Tests:
+   `tests/test_cleanup_keeps_behaviour.py`. Three "clean" runs on 2026-12-21 never reached the code: Ollama could not
+   load the model. Loads took 11-76 s in the morning, 233 s at 14:52, and failed from 15:02 on, even with
+   OLLAMA_LOAD_TIMEOUT=20m. Free RAM had fallen to about 16 GB, with ComfyUI (started by KeyFrame OS) holding about
+   27 GB; the model needs about 12 GB of system RAM on top of the GPU.
 3. **The password manager stores passwords as plain text** in the browser. Its report says so, but it should encrypt
    them or refuse. Do not use that page for real passwords.
 
